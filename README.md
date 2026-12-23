@@ -15,7 +15,7 @@ DeepSeek Harness（DSH）插件：从压敏胶（PSA）文献 PDF 中抽取**样
 
 1. 克隆本仓库：
    ```bash
-   git clone https://github.com/<your-name>/psa-lit-extractor.git
+   git clone https://github.com/XY3283550595/psa-lit-extractor.git
    ```
 2. 在 DSH 中把它作为本地 bundle 安装（插件管理 / `plugin_manager install_bundle`，目标为克隆下来的目录），然后在 **设置 → 插件** 中确认 `psa-lit-extractor` 已启用。
 3. 建议安装后禁用/启用一次插件以加载配置；此后修改源码同样需要重载一次（HMR 不监听本地插件目录）。
