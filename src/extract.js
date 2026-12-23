@@ -1,0 +1,1037 @@
+// Core extraction pipeline: discover PDFs -> Pass A (samples/formulation) -> Pass B (observations)
+// -> normalize/verify/dedupe -> assign ids -> write independent batch files.
+import fs from 'node:fs';
+import path from 'node:path';
+import { readPdfPages, guessDoi, guessYear } from './pdf.js';
+import { readZoteroItems, listPdfs } from './zotero.js';
+import { canonicalProperty, standardizeValue, PROPERTY_MAP, propertyFamily, normalizeUnitString } from './ontology.js';
+import {
+  cleanText, parseJsonLoose, verifyEvidence, roundSig, normLabel, batchId, fmtDate,
+  makeLogger, mapLimit, safeFileName,
+} from './util.js';
+import { writeBatchFiles, writeJsonAtomic, BATCH_FILES } from './export.js';
+import { SAMPLE_SYSTEM, sampleUser, OBS_SYSTEM, obsUser } from './prompts.js';
+
+// ---------- helpers ----------
+function asStr(v, max = 3000) {
+  if (v === null || v === undefined) return '';
+  let s = typeof v === 'string' ? v : Array.isArray(v) ? v.join('; ') : typeof v === 'object' ? JSON.stringify(v) : String(v);
+  s = s.trim();
+  return s.length > max ? s.slice(0, max) : s;
+}
+
+function asBool(v) {
+  if (v === true) return true;
+  if (v === false) return false;
+  if (v === null || v === undefined) return false;
+  const s = String(v).trim().toLowerCase();
+  return s === 'true' || s === 'yes' || s === '1' || s === '是' || s === 'y';
+}
+
+function parseNum(v) {
+  if (v === null || v === undefined || v === '') return null;
+  if (typeof v === 'number') return Number.isFinite(v) ? v : null;
+  const s = String(v).replace(/,/g, '').trim();
+  if (!s || /^n\/?a$|^null$|^-$|^—$/.test(s.toLowerCase())) return null;
+  const m = s.match(/[-+]?\d*\.?\d+(?:[eE][-+]?\d+)?/);
+  if (!m) return null;
+  const n = Number(m[0]);
+  return Number.isFinite(n) ? n : null;
+}
+
+function parseAngle(v) {
+  if (v === null || v === undefined || v === '') return '';
+  const s = String(v).trim();
+  if (/未明确|assumed|unknown|n\/a|na/i.test(s)) return '';
+  if (/180/.test(s)) return '180';
+  if (/90/.test(s)) return '90';
+  const n = parseNum(s);
+  if (n === 180 || n === 90) return String(n);
+  return '';
+}
+
+function parseTemp(v) {
+  if (v === null || v === undefined || v === '') return null;
+  const s = String(v).trim();
+  if (/^(rt|room temp|room temperature|ambient|室温|常温)$/i.test(s)) return 25;
+  const n = parseNum(s);
+  return n === null ? null : n;
+}
+
+function splitText(text, maxChars) {
+  const pieces = [];
+  let rest = String(text ?? '');
+  while (rest.length > maxChars) {
+    let cut = rest.lastIndexOf('\n\n', maxChars);
+    if (cut < maxChars * 0.4) cut = rest.lastIndexOf('\n', maxChars);
+    if (cut < maxChars * 0.4) cut = rest.lastIndexOf('. ', maxChars);
+    if (cut < maxChars * 0.4) cut = maxChars;
+    pieces.push(rest.slice(0, cut).trim());
+    rest = rest.slice(cut).trim();
+  }
+  if (rest.trim()) pieces.push(rest.trim());
+  return pieces;
+}
+
+export function chunkPages(pages, maxChars) {
+  const chunks = [];
+  let cur = { pageNums: [], texts: [], len: 0 };
+  const flush = () => {
+    if (!cur.texts.length) return;
+    chunks.push({ text: cur.texts.join('\n'), pageNums: [...new Set(cur.pageNums)] });
+    cur = { pageNums: [], texts: [], len: 0 };
+  };
+  for (const page of pages) {
+    const text = cleanText(page.text || '').trim();
+    if (!text) continue;
+    const marker = `[[PAGE ${page.num}]]\n`;
+    if (cur.len + marker.length + text.length > maxChars && cur.texts.length) flush();
+    if (marker.length + text.length > maxChars) {
+      for (const piece of splitText(text, Math.max(1000, maxChars - marker.length - 40))) {
+        if (cur.len + marker.length + piece.length > maxChars && cur.texts.length) flush();
+        cur.pageNums.push(page.num);
+        cur.texts.push(marker + piece);
+        cur.len += marker.length + piece.length + 1;
+      }
+    } else {
+      cur.pageNums.push(page.num);
+      cur.texts.push(marker + text);
+      cur.len += marker.length + text.length + 1;
+    }
+  }
+  flush();
+  return chunks;
+}
+
+// ---------- document-level hints (units, substrates, conditions) ----------
+function hintSnippets(flat, re, max = 2, radius = 80, need = null) {
+  const out = [];
+  re.lastIndex = 0;
+  let m;
+  while ((m = re.exec(flat)) && out.length < max) {
+    const start = Math.max(0, m.index - radius);
+    const end = Math.min(flat.length, m.index + m[0].length + radius);
+    const snip = flat.slice(start, end).replace(/\s+/g, ' ').trim();
+    if (need && !need.test(snip)) continue;
+    if (snip.length > 4 && !out.includes(snip)) out.push(snip.length > 220 ? `${snip.slice(0, 220)}…` : snip);
+  }
+  return out;
+}
+
+// Build a compact "document-level clues" block from the full text. Tables often omit units
+// (N/25 mm) and substrates (PE sheet / stainless steel plate) that only appear in Methods or
+// running text far away from the table, so every observation chunk gets these clues.
+export function buildDocHints(pages) {
+  const flat = pages.map((p) => p.text || '').join('\n').replace(/\s+/g, ' ');
+  const lines = [];
+  const hasN25 = /N\s*[.\/·]\s*25\s*mm|N\s*\/\s*25\s*mm/i.test(flat);
+  const n25 = hintSnippets(flat, /N\s*[.\/·]\s*25\s*mm(?:\s*-\s*1)?/gi, 3, 60);
+  const nm = hintSnippets(flat, /N\s*\/\s*mm(?:\.?\s*-\s*1)?|N\s*m\s*[-−]\s*1/gi, 2, 50);
+  if (n25.length) lines.push(`- 剥离强度单位：原文出现 N/25 mm 写法（…${n25[0]}…）。表头未标单位的剥离强度按 N/25 mm 记录（unit_original="N/25 mm"，换算 N/m 为 ×40），不得写成 "N"。`);
+  if (nm.length) lines.push(`- 剥离强度单位：原文出现 N/m 写法（…${nm[0]}…）。`);
+  const gf25 = hintSnippets(flat, /gf\s*[\/·]\s*25\s*mm/gi, 3, 60);
+  if (gf25.length) lines.push(`- 剥离强度单位：原文出现 gf/25 mm 写法（…${gf25[0]}…）。凡剥离强度以克力报告且上下文/表头为每 25 mm 宽度时，unit_original 必须写 "gf/25 mm"（换算 N/m 为 ×0.392266），不要只写 "gf"。`);
+  const subj = [];
+  for (const snip of hintSnippets(flat, /(?:adhered to|bonded to|coated on|test panel|test substrate|peel(?:ed)? from|substrate(?:s)? (?:was|were|used))[^.]{0,120}/gi, 6, 0)) {
+    if (/stainless|steel|\bPE\b|polyethylene|glass|PET|polyester|PMMA|alumin(?:i)?um|polypropylene|\bPP\b/i.test(snip) && !subj.includes(snip)) subj.push(snip);
+  }
+  for (const snip of hintSnippets(flat, /(?:stainless[- ]steel|steel|\bPE\b|polyethylene|glass|PET|PMMA|alumin(?:i)?um)[^.]{0,40}(?:plate|plates|sheet|sheets|panel|panels|substrate|slide|slides|surface)/gi, 6, 0)) {
+    if (!subj.some((x) => x.includes(snip) || snip.includes(x))) subj.push(snip);
+  }
+  if (subj.length) lines.push(`- 基材线索：${subj.slice(0, 4).map((x) => `“${x}”`).join('；')}。请按样品/表格/图注对应填 substrate，不要跨样品混用。`);
+  const contact = hintSnippets(flat, /contact\s+angles?[^.]{0,160}/gi, 5, 20, /\d/);
+  if (contact.length) lines.push(`- 接触角线索：${contact.map((x) => `“${x}”`).join('；')}。`);
+  const tg = hintSnippets(flat, /(?:\bTg\b|glass transition temperature)[^.]{0,140}/gi, 2, 20, /\d/);
+  if (tg.length) lines.push(`- Tg 线索（注意原文负号）：${tg.map((x) => `“${x}”`).join('；')}。`);
+  const hold = hintSnippets(flat, /(?:holding\s+(?:power|time|strength)|adhesive-holding\s+time)[^.]{0,80}?\d+(?:\.\d+)?\s*(?:min|mins|minutes|h|hr|hours?)\b/gi, 3, 30);
+  if (hold.length) lines.push(`- 持粘线索：${hold.map((x) => `“${x}”`).join('；')}。`);
+  const angle = hintSnippets(flat, /(?:180|90)\s*[°◦]\s*(?:peel|peeling)|peel[^.]{0,40}(?:180|90)\s*[°◦]/gi, 2, 30);
+  if (angle.length) lines.push(`- 剥离角度线索：${angle.map((x) => `“${x}”`).join('；')}。`);
+  let text = lines.join('\n');
+  if (text.length > 1800) text = text.slice(0, 1790) + '…';
+  return { text, hasN25 };
+}
+
+// Split one chunk in two at a page boundary (falls back to a line boundary) so a
+// truncated / unparseable answer can be retried on smaller inputs.
+export function splitChunkInTwo(chunk) {
+  const parts = String(chunk.text || '').split(/(?=\[\[PAGE \d+\]\]\n)/).filter((x) => x.trim());
+  let leftText;
+  let rightText;
+  if (parts.length >= 2) {
+    const total = parts.reduce((n, x) => n + x.length, 0);
+    let acc = 0;
+    let cut = 1;
+    for (let k = 0; k < parts.length - 1; k++) {
+      acc += parts[k].length;
+      cut = k + 1;
+      if (acc >= total / 2) break;
+    }
+    leftText = parts.slice(0, cut).join('');
+    rightText = parts.slice(cut).join('');
+  } else {
+    // Single-page / single-table chunk: split on line boundaries but keep the table header
+    // in front of the second half so column alignment does not drift after truncation.
+    const t = chunk.text;
+    const lines = t.split('\n');
+    const numCount = (l) => (String(l).match(/(?<![\w.])[-+]?\d+(?:[.,]\d+)?(?![\w])/g) || []).length;
+    let accLen = 0;
+    let cutLine = lines.length;
+    for (let i = 0; i < lines.length; i++) {
+      accLen += lines[i].length + 1;
+      if (accLen >= t.length / 2) { cutLine = i + 1; break; }
+    }
+    cutLine = Math.max(1, Math.min(lines.length - 1, cutLine));
+    let header = [];
+    const cutInsideData = cutLine > 0 && cutLine < lines.length
+      && numCount(lines[cutLine - 1]) + numCount(lines[cutLine]) >= 2;
+    if (cutInsideData) {
+      // Data rows carry >=3 numbers; walk back to the first data row, then take everything above it
+      // up to a blank line / page marker / prose sentence as the full table header (caption, columns).
+      const isRow = (l) => {
+        const t = String(l).trim();
+        if (t.length > 300) return false;
+        const rest = t.replace(/^\S+\s*/, ''); // strip the sample label token
+        return numCount(t) >= 3 && !/[a-z]/i.test(rest); // data rows are numeric after the label
+      };
+      let s = cutLine - 1;
+      while (s > 0 && isRow(lines[s - 1])) s--;
+      let h = s - 1;
+      while (h >= 0) {
+        const l = lines[h].trim();
+        if (!l || /^\[\[PAGE/.test(l) || l.length > 240) break;
+        if (/[.;]$/.test(l) && (l.match(/[A-Za-z]{3,}/g) || []).length >= 5) break;
+        h--;
+      }
+      header = lines.slice(h + 1, s);
+      if (header.join('\n').length > 1400) header = header.slice(-20);
+    }
+    leftText = lines.slice(0, cutLine).join('\n');
+    rightText = (header.length ? `${header.join('\n')}\n[续表，表头同上]\n` : '') + lines.slice(cutLine).join('\n');
+  }
+  const pagesOf = (txt) => [...txt.matchAll(/\[\[PAGE (\d+)\]\]/g)].map((m) => Number(m[1]));
+  const mk = (txt) => {
+    const pgs = pagesOf(txt);
+    return { text: txt.trim(), pageNums: pgs.length ? [...new Set(pgs)] : chunk.pageNums.slice() };
+  };
+  return [mk(leftText), mk(rightText)].filter((c) => c.text);
+}
+
+const RETRYABLE_CHUNK = /max-tokens|max_tokens|length|invalid JSON|empty text|无法解析|truncat/i;
+
+// Ask the model for one chunk; on a retryable failure (output truncated by max tokens,
+// or JSON that does not parse) split the chunk in half and recurse.
+export async function askWithSplit({ chunk, ask, label, log, depth = 0, maxDepth = 6 }) {
+  try {
+    return await ask(chunk, label);
+  } catch (err) {
+    const msg = err?.message || String(err);
+    if (depth >= maxDepth || !RETRYABLE_CHUNK.test(msg)) throw err;
+    const parts = splitChunkInTwo(chunk);
+    if (parts.length < 2) throw err;
+    log(`${label}: ${msg.slice(0, 160)}；拆成 ${parts.length} 个更小的块重试`, 'warn');
+    const out = [];
+    for (const part of parts) {
+      const sub = await askWithSplit({ chunk: part, ask, label: `${label}.${out.length + 1}`, log, depth: depth + 1, maxDepth });
+      if (Array.isArray(sub)) out.push(...sub);
+    }
+    return out;
+  }
+}
+
+function truncatePages(pages, maxChars) {
+  const out = [];
+  let used = 0;
+  for (const page of pages) {
+    if (used >= maxChars) break;
+    const remain = maxChars - used;
+    let text = cleanText(page.text || '').trim();
+    if (text.length > remain) text = text.slice(0, remain);
+    out.push({ num: page.num, text });
+    used += text.length;
+  }
+  return out;
+}
+
+function guessSourceType(doc) {
+  const title = `${doc.title || ''} ${doc.file || ''}`;
+  if (/supporting information|\bSI\b/i.test(title)) return 'journal_si';
+  if (/\bPatent\b|专利|US\d{6,}|CN\d{6,}|WO\d{4}/i.test(title)) return 'patent';
+  if (/thesis|dissertation|学位论文/i.test(title)) return 'thesis';
+  if (/\b10\.\d{4,9}\//.test(doc.doi || '')) return 'journal';
+  return 'unknown';
+}
+
+async function askJson(llm, { system, user, label, expectKey, log }) {
+  for (let attempt = 0; attempt < 2; attempt++) {
+    let res;
+    try {
+      res = await llm.complete({
+        system,
+        user: attempt === 0 ? user : `${user}\n\n注意：上一次输出不是合法 JSON。请直接输出一个合法 JSON 对象（键为 "${expectKey}"），不要任何其他文字或代码块。`,
+        json: true,
+        label,
+      });
+      // A salvaged partial reply is better than nothing, but it silently drops the tail of a
+      // long table. Treat truncation as retryable so the caller splits the chunk and re-asks
+      // for smaller slices; only if splitting bottoms out does the chunk fail.
+      if (res.truncated) throw new Error(`${label}: output truncated by max-tokens`);
+    } catch (err) {
+      // A token-truncated answer won't get better by asking the same prompt again: let the
+      // caller shrink the chunk instead of doubling the request count.
+      if (/max-tokens|max_tokens/i.test(err?.message || '')) throw err;
+      throw err;
+    }
+    const parsed = parseJsonLoose(res.text);
+    if (parsed && typeof parsed === 'object') {
+      const obj = Array.isArray(parsed) ? { [expectKey]: parsed } : parsed;
+      if (Array.isArray(obj[expectKey])) return { obj, result: res };
+      log(`${label}: JSON 缺少 "${expectKey}" 数组，重试`, 'warn');
+    } else {
+      log(`${label}: 无法解析 JSON，重试`, 'warn');
+    }
+  }
+  throw new Error(`${label}: model returned invalid JSON twice`);
+}
+
+// ---------- library discovery ----------
+export function listLibrary(cfg) {
+  const out = { zotero: null, pdfDir: null };
+  try {
+    const items = readZoteroItems(cfg.zoteroDataDir, { withPdfsOnly: false });
+    const withPdfs = items.filter((it) => it.pdfs.length > 0);
+    out.zotero = {
+      dataDir: cfg.zoteroDataDir,
+      ok: true,
+      items: items.length,
+      itemsWithPdf: withPdfs.length,
+      pdfCount: items.reduce((n, it) => n + it.pdfs.length, 0),
+      recent: withPdfs.slice(-30).map((it) => ({ title: it.title, doi: it.doi, year: it.year, pdfs: it.pdfs })),
+    };
+  } catch (err) {
+    out.zotero = { dataDir: cfg.zoteroDataDir, ok: false, error: String(err?.message || err) };
+  }
+  try {
+    const pdfs = listPdfs(cfg.pdfDir);
+    out.pdfDir = { dir: cfg.pdfDir, ok: true, count: pdfs.length, files: pdfs.slice(0, 200) };
+  } catch (err) {
+    out.pdfDir = { dir: cfg.pdfDir, ok: false, error: String(err?.message || err) };
+  }
+  return out;
+}
+
+export function discoverDocs(cfg, opts = {}) {
+  const { paths = [], dirs = [], source = 'auto', doi = '', limit = 0, tag = '' } = opts;
+  const docs = [];
+  const seen = new Set();
+  const add = (file, meta) => {
+    if (!file) return;
+    const abs = path.resolve(file);
+    if (seen.has(abs.toLowerCase())) return;
+    seen.add(abs.toLowerCase());
+    docs.push({ file: abs, ...meta });
+  };
+  const localMeta = (file) => ({ source: 'local_pdf', title: path.basename(file, path.extname(file)), doi: '', year: null, zoteroKey: '', itemType: 'pdf' });
+  // Accept a PDF file, or a directory (scanned recursively, up to 6 levels) as a local input.
+  const addLocalPath = (p) => {
+    const abs = path.resolve(String(p).replace(/^["']|["']$/g, '').trim());
+    let st;
+    try { st = fs.statSync(abs); } catch { return false; }
+    if (st.isDirectory()) {
+      for (const pdf of listPdfs(abs, { recursive: true, maxDepth: 6 })) add(pdf, localMeta(pdf));
+      return true;
+    }
+    if (st.isFile() && /\.pdf$/i.test(abs)) {
+      add(abs, localMeta(abs));
+      return true;
+    }
+    return false;
+  };
+  const explicitLocal = (Array.isArray(paths) && paths.length) || (Array.isArray(dirs) && dirs.length);
+  if (explicitLocal) {
+    // Explicit local inputs (files or folders) override Zotero / pdfDir discovery.
+    let missing = 0;
+    for (const p of paths) if (!addLocalPath(p)) missing++;
+    for (const d of dirs) if (!addLocalPath(d)) missing++;
+    if (!docs.length && missing) {
+      throw new Error('指定的本地路径中没有找到 PDF 文件（请检查路径是否存在、是否为 PDF 或包含 PDF 的文件夹）');
+    }
+  } else {
+    if (source === 'zotero' || source === 'auto') {
+      try {
+        const items = readZoteroItems(cfg.zoteroDataDir, { withPdfsOnly: true });
+        for (const it of items) {
+          for (const pdf of it.pdfs) {
+            add(pdf, {
+              source: it.publication || 'Zotero',
+              title: it.title || path.basename(pdf, path.extname(pdf)),
+              doi: it.doi || '',
+              year: it.year ?? null,
+              zoteroKey: it.key || '',
+              itemType: it.itemType || '',
+            });
+          }
+        }
+      } catch (err) {
+        if (source === 'zotero') throw err;
+      }
+    }
+    if (source === 'pdf_dir' || source === 'auto' || (source === 'zotero' && !docs.length)) {
+      for (const pdf of listPdfs(cfg.pdfDir)) {
+        add(pdf, { source: 'local_pdf', title: path.basename(pdf, path.extname(pdf)), doi: '', year: null, zoteroKey: '', itemType: 'pdf' });
+      }
+    }
+  }
+  let out = docs;
+  if (tag) {
+    const t = String(tag).toLowerCase();
+    out = out.filter((d) => `${d.title} ${d.file} ${d.doi}`.toLowerCase().includes(t));
+  }
+  if (doi) {
+    const d = String(doi).toLowerCase().replace(/^https?:\/\/(dx\.)?doi\.org\//, '');
+    out = out.filter((x) => (x.doi || '').toLowerCase() === d || (x.title || '').toLowerCase().includes(d));
+  }
+  const lim = Number(limit || 0);
+  if (lim > 0) out = out.slice(0, lim);
+  return out;
+}
+
+// ---------- normalization ----------
+function validPage(v, doc) {
+  const p = Number(v);
+  if (!Number.isFinite(p)) return null;
+  const n = Math.trunc(p);
+  if (n < 1 || n > (doc.numPages || 1e9)) return null;
+  return n;
+}
+
+function normSample(raw, chunk, doc) {
+  if (!raw || typeof raw !== 'object') return null;
+  const label = asStr(raw.sample_label ?? raw.label ?? raw.name, 80).trim();
+  if (!label) return null;
+  const page = validPage(raw.page, doc) ?? chunk.pageNums[0] ?? 1;
+  const evidence = asStr(raw.evidence, 200);
+  return {
+    sample_label: label,
+    system: asStr(raw.system, 80),
+    subsystem: '',
+    formulation: asStr(raw.formulation, 3000),
+    formulation_raw: asStr(raw.formulation_raw, 4000),
+    process: asStr(raw.process, 1500),
+    process_raw: asStr(raw.process_raw, 2000),
+    conditions_raw: asStr(raw.conditions_raw, 1000),
+    substrates: Array.isArray(raw.substrates) ? raw.substrates.map((s) => asStr(s, 60)).filter(Boolean).join('; ') : asStr(raw.substrates, 300),
+    evidence,
+    page,
+    is_estimated: asBool(raw.is_estimated),
+    data_level: /table|表/i.test(evidence) ? 'table' : 'text',
+    si_status: /supporting|\bSI\b|补充信息|支撑信息/i.test(evidence) ? 'referenced_si' : 'unknown',
+    notes: asStr(raw.notes, 500),
+  };
+}
+
+function normObservation(raw, chunk, doc) {
+  if (!raw || typeof raw !== 'object') return null;
+  const propRaw = asStr(raw.property ?? raw.property_name, 80);
+  if (!propRaw) return null;
+  const label = asStr(raw.sample_label ?? raw.sample, 80).trim();
+  const valOrig = parseNum(raw.value_original ?? raw.value);
+  if (valOrig === null) return null;
+  const prop = canonicalProperty(propRaw);
+  const inOntology = PROPERTY_MAP.has(prop);
+  const unitOrig = asStr(raw.unit_original ?? raw.unit, 50).replace(/\s+/g, ' ');
+  const modelStd = parseNum(raw.value_standard);
+  const modelStdUnit = asStr(raw.unit_standard, 50);
+  let std;
+  if (inOntology) {
+    std = standardizeValue(prop, valOrig, unitOrig, modelStd, modelStdUnit);
+  } else {
+    std = {
+      value: modelStd ?? valOrig,
+      unit: modelStdUnit || unitOrig,
+      converted: false,
+      note: `property "${propRaw}" not in ontology; kept raw value`,
+    };
+  }
+  const notes = [];
+  if (asStr(raw.notes, 500)) notes.push(asStr(raw.notes, 500));
+  if (prop !== propRaw && !prop.startsWith('other:')) notes.push(`property normalized: ${propRaw} -> ${prop}`);
+  if (std.note) notes.push(std.note);
+
+  let page = validPage(raw.page, doc);
+  if (page === null) page = chunk.pageNums[0] ?? 1;
+
+  let angle = parseAngle(raw.peel_angle);
+  let angleBasis = asStr(raw.angle_basis, 30).toLowerCase();
+  const fam = propertyFamily(prop);
+  if (fam === 'peel') {
+    if (!angle) {
+      if (/^peel_90/.test(prop)) { angle = '90'; angleBasis = 'reported'; }
+      else if (/^peel_180/.test(prop)) { angle = '180'; angleBasis = 'reported'; }
+      else angleBasis = 'assumed';
+    } else if (!angleBasis) {
+      angleBasis = 'reported';
+    }
+  } else {
+    angle = '';
+    angleBasis = '';
+  }
+
+  const ev = asStr(raw.evidence, 200);
+  const quote = asStr(raw.evidence_quote ?? raw.quote, 400);
+  let level = asStr(raw.data_level, 20).toLowerCase();
+  if (!/^(table|text)$/.test(level)) level = /table|表/i.test(ev) ? 'table' : 'text';
+
+  return {
+    sample_label: label,
+    property: prop,
+    property_raw: propRaw,
+    value_original: valOrig,
+    unit_original: unitOrig,
+    value_standard: std.value === null || std.value === undefined ? null : roundSig(std.value, 6),
+    unit_standard: std.unit || '',
+    peel_angle: angle,
+    angle_basis: angleBasis,
+    substrate: asStr(raw.substrate, 120),
+    test_method: asStr(raw.test_method, 200),
+    test_temperature_C: parseTemp(raw.test_temperature_C ?? raw.test_temperature),
+    condition: asStr(raw.condition, 300),
+    data_level: level,
+    evidence: ev,
+    evidence_quote: quote,
+    page,
+    notes: notes.filter(Boolean).join('; '),
+    is_estimated: asBool(raw.is_estimated),
+    _chunkPages: chunk.pageNums.slice(),
+    _unitConverted: std.converted,
+    _conversionNote: std.note || '',
+  };
+}
+
+// ---------- evidence verification ----------
+function verifyObsEvidence(obs, doc) {
+  if (!obs.evidence_quote) return { verified: false, page: obs.page, confidence: 0 };
+  const pageByNum = new Map(doc.pages.map((p) => [p.num, p.text || '']));
+  const candidates = [];
+  if (pageByNum.has(obs.page)) candidates.push(obs.page);
+  for (const p of obs._chunkPages || []) if (!candidates.includes(p)) candidates.push(p);
+  for (const p of [obs.page - 1, obs.page + 1]) if (p >= 1 && p <= doc.numPages && !candidates.includes(p)) candidates.push(p);
+  for (const p of candidates) {
+    const r = verifyEvidence(obs.evidence_quote, pageByNum.get(p) || '');
+    if (r.verified) {
+      if (p !== obs.page) obs.notes = [obs.notes, `evidence found on page ${p} (model said ${obs.page})`].filter(Boolean).join('; ');
+      return { verified: true, page: p, confidence: r.confidence };
+    }
+  }
+  return { verified: false, page: obs.page, confidence: 0 };
+}
+
+// ---------- per-document extraction ----------
+export async function extractDocument(docInfo, cfg, llm, log, docIndex = 0) {
+  const started = Date.now();
+  const doc = {
+    key: '',
+    title: docInfo.title || path.basename(docInfo.file, path.extname(docInfo.file)),
+    doi: docInfo.doi || '',
+    year: docInfo.year ?? null,
+    source: docInfo.source || 'local_pdf',
+    file: docInfo.file,
+    zoteroKey: docInfo.zoteroKey || '',
+    status: 'pending',
+    errors: [],
+    chunkCounts: { sample: 0, observations: 0 },
+    pages: [],
+    samples: [],
+    observations: [],
+  };
+  const slugBase = (doc.doi || path.basename(doc.file, path.extname(doc.file))).replace(/[^a-zA-Z0-9._-]+/g, '_').slice(0, 48) || 'doc';
+  doc.key = `${String(docIndex + 1).padStart(2, '0')}-${slugBase}`;
+
+  let parsed;
+  try {
+    parsed = await readPdfPages(doc.file);
+  } catch (err) {
+    doc.status = 'failed';
+    doc.error = `PDF 读取失败: ${err?.message || err}`;
+    doc.durationMs = Date.now() - started;
+    return doc;
+  }
+  const rawPages = parsed.pages;
+  const totalChars = rawPages.reduce((n, p) => n + (p.text?.length || 0), 0);
+  doc.numPages = parsed.numPages;
+  doc.textChars = totalChars;
+  const headText = rawPages.slice(0, 2).map((p) => p.text || '').join('\n');
+  if (!doc.doi) doc.doi = guessDoi(headText) || '';
+  if (!doc.year) doc.year = guessYear(headText) || null;
+  if (!doc.title || doc.title === path.basename(doc.file, path.extname(doc.file))) {
+    if (parsed.metadata?.title && parsed.metadata.title.trim().length > 4) doc.title = parsed.metadata.title.trim();
+  }
+  doc.source_type = guessSourceType(doc);
+  if (totalChars < 400) {
+    doc.status = 'skipped';
+    doc.error = '无文字层（可能是图片型扫描件；v1 不支持 OCR）';
+    doc.durationMs = Date.now() - started;
+    return doc;
+  }
+  const pages = truncatePages(rawPages, cfg.maxTextChars);
+  doc.pages = pages;
+  const docHints = buildDocHints(pages);
+
+  // Pass A: samples / formulations
+  const sampleChunks = chunkPages(pages, cfg.sampleChunkChars);
+  doc.chunkCounts.sample = sampleChunks.length;
+  const sampleLabels = [];
+  const sampleByKey = new Map();
+  const addSample = (s) => {
+    if (!s) return;
+    const key = normLabel(s.sample_label);
+    const prev = sampleByKey.get(key);
+    if (!prev) {
+      s._order = sampleByKey.size;
+      sampleByKey.set(key, s);
+      sampleLabels.push(s.sample_label);
+      return;
+    }
+    for (const f of ['system', 'formulation', 'formulation_raw', 'process', 'process_raw', 'conditions_raw', 'substrates', 'evidence', 'notes']) {
+      if ((!prev[f] || prev[f].length < 8) && s[f]) prev[f] = s[f];
+    }
+    if (s.formulation_raw && s.formulation_raw.length > (prev.formulation_raw || '').length) prev.formulation_raw = s.formulation_raw;
+    if (s.process_raw && s.process_raw.length > (prev.process_raw || '').length) prev.process_raw = s.process_raw;
+  };
+  if (sampleChunks.length) {
+    const sampleResults = await mapLimit(sampleChunks, Math.max(1, cfg.concurrency), async (chunk, i) => {
+      try {
+        const label = `[${doc.key}] 配方 ${i + 1}/${sampleChunks.length}`;
+        const samples = await askWithSplit({
+          chunk,
+          log,
+          label,
+          ask: async (ch, lbl) => {
+            const { obj } = await askJson(llm, {
+              system: SAMPLE_SYSTEM,
+              user: sampleUser(doc, ch, i, sampleChunks.length),
+              label: lbl,
+              expectKey: 'samples',
+              log,
+            });
+            return (Array.isArray(obj.samples) ? obj.samples : []).map((raw) => normSample(raw, ch, doc)).filter(Boolean);
+          },
+        });
+        return samples;
+      } catch (err) {
+        log(`[${doc.key}] 配方分块 ${i + 1} 失败: ${err?.message || err}`, 'warn');
+        return { __error: err };
+      }
+    });
+    sampleResults.forEach((res, i) => {
+      if (!res || res.__error) {
+        doc.errors.push(`sample chunk ${i + 1}: ${res?.__error?.message || 'failed'}`);
+        return;
+      }
+      const arr = Array.isArray(res) ? res : [];
+      arr.forEach((s) => addSample(s));
+    });
+  }
+  doc.samples = [...sampleByKey.values()].sort((a, b) => (a._order ?? 0) - (b._order ?? 0));
+
+  // Pass B: observations
+  const obsChunks = chunkPages(pages, cfg.chunkChars);
+  doc.chunkCounts.observations = obsChunks.length;
+  const allObs = [];
+  if (obsChunks.length) {
+    const obsResults = await mapLimit(obsChunks, Math.max(1, cfg.concurrency), async (chunk, i) => {
+      try {
+        const label = `[${doc.key}] 观测 ${i + 1}/${obsChunks.length}`;
+        return await askWithSplit({
+          chunk,
+          log,
+          label,
+          ask: async (ch, lbl) => {
+            const { obj } = await askJson(llm, {
+              system: OBS_SYSTEM,
+              user: obsUser(doc, ch, i, obsChunks.length, sampleLabels, docHints.text),
+              label: lbl,
+              expectKey: 'observations',
+              log,
+            });
+            return (obj.observations || []).map((raw) => normObservation(raw, ch, doc)).filter(Boolean);
+          },
+        });
+      } catch (err) {
+        log(`[${doc.key}] 观测分块 ${i + 1} 失败: ${err?.message || err}`, 'warn');
+        return { __error: err };
+      }
+    });
+    obsResults.forEach((res, i) => {
+      if (!res || res.__error) {
+        doc.errors.push(`observation chunk ${i + 1}: ${res?.__error?.message || 'failed'}`);
+        return;
+      }
+      for (const o of res) allObs.push(o);
+    });
+  }
+
+  // Repair peel observations whose table omitted the unit (or wrote bare "N") when the
+  // document itself uses N/25 mm ("N.25 mm-1" / "N/25 mm") elsewhere.
+  if (docHints.hasN25) {
+    for (const o of allObs) {
+      if (propertyFamily(o.property) !== 'peel') continue;
+      if (o.value_standard !== null && o.value_standard !== undefined) continue;
+      const u = normalizeUnitString(o.unit_original);
+      const v = Number(o.value_original);
+      if (!['', 'n', 'mn', 'gf', 'kgf', 'cn'].includes(u)) continue;
+      if (!Number.isFinite(v) || v <= 0) continue;
+      const std = standardizeValue(o.property, v, 'N/25 mm', null, null);
+      if (std.value === null) continue;
+      o.value_standard = roundSig(std.value, 6);
+      o.unit_standard = std.unit;
+      o.unit_original = 'N/25 mm';
+      o.notes = [o.notes, `原文未给单位（或仅写 "${u}"），按全文 N/25 mm 线索推断并换算为 N/m`].filter(Boolean).join('; ');
+      o._unitInferred = true;
+    }
+  }
+
+  // match labels to samples (auto-create where missing) + verify evidence + dedupe
+  const autoSamples = [];
+  const findSample = (label) => {
+    const k = normLabel(label);
+    if (k && sampleByKey.has(k)) return sampleByKey.get(k);
+    if (k.length >= 3) {
+      for (const [key, s] of sampleByKey) {
+        if (key.length >= 3 && (key.includes(k) || k.includes(key))) return s;
+      }
+    }
+    return null;
+  };
+  const dedupe = new Map();
+  const obsKey = (o) => [normLabel(o.sample_label), o.property, o.value_standard ?? '', o.unit_standard || '', o.peel_angle || '', normLabel(o.substrate), normLabel(o.condition)].join('|');
+  let dropped = 0;
+  for (const o of allObs) {
+    let matched = o.sample_label ? findSample(o.sample_label) : null;
+    if (!matched) {
+      const label = o.sample_label || '未命名样品';
+      const key = normLabel(label) || `auto${autoSamples.length + 1}`;
+      matched = {
+        sample_label: label,
+        system: '',
+        subsystem: '',
+        formulation: '',
+        formulation_raw: '',
+        process: '',
+        process_raw: '',
+        conditions_raw: '',
+        substrates: '',
+        evidence: '',
+        page: o.page,
+        is_estimated: false,
+        data_level: 'text',
+        si_status: 'unknown',
+        notes: '由性能观测标签自动补建（配方抽取未列出该标签）',
+        sample_role: 'auto_created',
+        _order: 10000 + autoSamples.length,
+        _verify: false,
+      };
+      autoSamples.push(matched);
+      sampleByKey.set(key, matched);
+      sampleLabels.push(label);
+    }
+    if (!o.sample_label) o.sample_label = matched.sample_label;
+    o.sample_label = matched.sample_label;
+    o._sample = matched;
+
+    const v = verifyObsEvidence(o, doc);
+    o.evidence_verified = v.verified;
+    if (v.verified && v.page !== o.page) o.page = v.page;
+    const flags = [];
+    if (!v.verified) flags.push('unverified');
+    if (o.is_estimated) flags.push('model_predicted');
+    if (o._conversionNote) flags.push('unit_check');
+    if (!o.unit_original) flags.push('unit_missing');
+    if (o.value_standard === null) flags.push('no_standard_value');
+    o.quality_flag = flags.join(';') || 'ok';
+
+    const dkey = obsKey(o);
+    const existing = dedupe.get(dkey);
+    if (existing) {
+      dropped++;
+      if (existing.data_level !== 'table' && o.data_level === 'table') dedupe.set(dkey, o);
+      continue;
+    }
+    dedupe.set(dkey, o);
+  }
+  doc.samples = [...sampleByKey.values()];
+  const finalObs = [...dedupe.values()];
+  // Contact angle measured on stainless steel: keep both the generic contact_deg record
+  // (substrate blank) and the steel-specific contact_SS_deg record, mirroring the gold schema.
+  for (const o of [...finalObs]) {
+    if (!Number.isFinite(Number(o.value_standard))) continue;
+    let extra = null;
+    if (o.property === 'contact_SS_deg') {
+      extra = { ...o, property: 'contact_deg', substrate: '', notes: [o.notes, 'generic record derived from contact_SS_deg (same measurement)'].filter(Boolean).join('; ') };
+    } else if (o.property === 'contact_deg' && /steel|stainless|不锈钢|钢/.test(String(o.substrate || ''))) {
+      extra = { ...o, property: 'contact_SS_deg', notes: [o.notes, 'steel-specific record derived from contact_deg (same measurement)'].filter(Boolean).join('; ') };
+    }
+    if (!extra) continue;
+    const k = obsKey(extra);
+    if (!dedupe.has(k)) { dedupe.set(k, extra); finalObs.push(extra); doc.contactDerived = (doc.contactDerived || 0) + 1; }
+  }
+  const order = new Map(doc.samples.map((s, i) => [s, i]));
+  finalObs.sort((a, b) => (order.get(a._sample) ?? 0) - (order.get(b._sample) ?? 0));
+  doc.observations = finalObs;
+  doc.deduped = dropped;
+  doc.durationMs = Date.now() - started;
+  doc.model = llm.state.lastBackend || '';
+  if (doc.errors.length && !doc.samples.length && !doc.observations.length) {
+    doc.status = 'failed';
+    doc.error = doc.errors[0];
+  } else {
+    doc.status = 'done';
+  }
+  log(`[${doc.key}] 完成：${doc.samples.length} 样品 / ${doc.observations.length} 观测（证据核验 ${doc.observations.filter((o) => o.evidence_verified).length}/${doc.observations.length}），耗时 ${((Date.now() - started) / 1000).toFixed(1)}s`);
+  return doc;
+}
+
+// ---------- batch progress ----------
+function makeProgress(batchDir, batch, log) {
+  const state = {
+    batchId: batch,
+    batchDir,
+    status: 'running',
+    stage: 'init',
+    done: 0,
+    total: 0,
+    message: '',
+    startedAt: fmtDate(),
+    updatedAt: fmtDate(),
+    logs: [],
+  };
+  const file = path.join(batchDir, 'progress.json');
+  const flush = () => {
+    state.updatedAt = fmtDate();
+    try { writeJsonAtomic(file, state); } catch { /* ignore */ }
+  };
+  flush();
+  return {
+    state,
+    update(patch) { Object.assign(state, patch); flush(); },
+    log(message, level = 'info') {
+      const line = `[psa-extract] ${fmtDate()} ${String(level).toUpperCase()} ${message}`;
+      state.logs.push(line);
+      if (state.logs.length > 200) state.logs.splice(0, state.logs.length - 200);
+      state.updatedAt = fmtDate();
+      flush();
+      log(message, level);
+    },
+  };
+}
+
+export function readProgress(batchDir) {
+  try {
+    return JSON.parse(fs.readFileSync(path.join(batchDir, 'progress.json'), 'utf8'));
+  } catch { return null; }
+}
+
+// ---------- ids + finalize ----------
+function assignIds(result) {
+  const short = result.batchId.replace(/^NB-/, '');
+  const date = result.createdAt;
+  const samples = [];
+  const observations = [];
+  result.docs.forEach((doc, di) => {
+    const docMap = new Map();
+    (doc.samples || []).forEach((s, si) => {
+      const sid = `S-${short}-${di + 1}${String(si + 1).padStart(2, '0')}`;
+      docMap.set(s, sid);
+      samples.push({
+        batch_id: result.batchId,
+        sample_id: sid,
+        doi: doc.doi || '',
+        source: doc.source || '',
+        year: doc.year ?? '',
+        title: doc.title || '',
+        system: s.system || '',
+        subsystem: s.subsystem || '',
+        sample_label: s.sample_label || '',
+        substrates: s.substrates || '',
+        formulation: s.formulation || '',
+        process: s.process || '',
+        conditions_raw: s.conditions_raw || '',
+        data_level: s.data_level || '',
+        evidence: s.evidence || '',
+        is_estimated: !!s.is_estimated,
+        source_file: doc.file || '',
+        page: s.page ?? '',
+        formulation_raw: s.formulation_raw || '',
+        process_raw: s.process_raw || '',
+        test_conditions_summary: s.conditions_raw || '',
+        sample_role: s.sample_role || 'formulation',
+        source_type: doc.source_type || 'unknown',
+        si_status: s.si_status || 'unknown',
+        notes: s.notes || '',
+        extraction_model: doc.model || '',
+        extracted_at: date,
+        evidence_verified: s._verify === false ? false : (s._verify === true ? true : ''),
+      });
+    });
+    let oi = 0;
+    (doc.observations || []).forEach((o) => {
+      oi++;
+      observations.push({
+        batch_id: result.batchId,
+        observation_id: `O-${short}-${di + 1}${String(oi).padStart(3, '0')}`,
+        sample_id: docMap.get(o._sample) || '',
+        sample_label: o.sample_label || '',
+        doi: doc.doi || '',
+        source_id: doc.key || '',
+        system: o._sample?.system || '',
+        property: o.property || '',
+        peel_angle: o.peel_angle || '',
+        angle_basis: o.angle_basis || '',
+        value_original: o.value_original ?? '',
+        unit_original: o.unit_original || '',
+        value_standard: o.value_standard ?? '',
+        unit_standard: o.unit_standard || '',
+        substrate: o.substrate || '',
+        test_method: o.test_method || '',
+        test_temperature_C: o.test_temperature_C ?? '',
+        dwell_time_original: '',
+        is_estimated: !!o.is_estimated,
+        quality_flag: o.quality_flag || '',
+        source_file: doc.file || '',
+        page: o.page ?? '',
+        evidence: o.evidence || '',
+        evidence_quote: o.evidence_quote || '',
+        evidence_verified: !!o.evidence_verified,
+        data_level: o.data_level || '',
+        notes: o.notes || '',
+        condition: o.condition || '',
+        replicates: '',
+        extraction_model: doc.model || '',
+        extracted_at: date,
+      });
+    });
+  });
+  result.samples = samples;
+  result.observations = observations;
+  return result;
+}
+
+function serializeDoc(doc) {
+  const clone = { ...doc };
+  clone.samples = (doc.samples || []).map(({ _order, _verify, ...rest }) => rest);
+  clone.observations = (doc.observations || []).map(({ _sample, _chunkPages, _unitConverted, _conversionNote, ...rest }) => rest);
+  delete clone.pages;
+  return clone;
+}
+
+function finalizeResult(result, batchDir, log) {
+  assignIds(result);
+  const out = { ...result, docs: result.docs.map((d) => serializeDoc(d)), files: [] };
+  const { files, counts } = writeBatchFiles(batchDir, out, log);
+  out.files = files;
+  out.counts = counts;
+  out.finishedAt = fmtDate();
+  writeJsonAtomic(path.join(batchDir, BATCH_FILES.json), out);
+  return { result: out, files, counts };
+}
+
+// ---------- public API ----------
+export async function runExtraction({ cfg, args = {}, log = makeLogger(), batchOverride = '' }) {
+  const started = Date.now();
+  const bid = batchOverride || batchId();
+  const baseDir = args.outputDir ? path.resolve(args.outputDir) : path.resolve(cfg.outputDir);
+  const batchDir = path.join(baseDir, bid);
+  fs.mkdirSync(path.join(batchDir, 'docs'), { recursive: true });
+  const progress = makeProgress(batchDir, bid, log);
+  progress.update({ stage: 'discover', message: '扫描文献来源…' });
+
+  const limit = args.limit !== undefined && args.limit !== null && args.limit !== '' ? Number(args.limit) : (Number(cfg.maxDocs) || 0);
+  const docsFound = discoverDocs(cfg, { paths: args.paths, dirs: args.dirs, source: args.source, doi: args.doi, tag: args.tag, limit });
+  if (!docsFound.length) {
+    progress.update({ status: 'failed', stage: 'discover', message: '未找到任何 PDF 文献。请检查 Zotero 数据目录/PDF 目录，或用 paths / dirs 指定本地 PDF 文件或文件夹。' });
+    throw new Error('未找到任何 PDF 文献。可先调用 psa_library 检查 Zotero 与 PDF 目录，或用 paths / dirs 指定本地 PDF 文件或文件夹。');
+  }
+
+  const result = {
+    batchId: bid,
+    batchDir,
+    createdAt: fmtDate(),
+    status: 'running',
+    type: 'independent_extraction_batch',
+    note: '独立新批次表；不写回 Zotero / 金标准 / 现有库。机器抽取，请人工抽查 evidence_quote。',
+    source: args.source || 'auto',
+    config: {
+      model: cfg.model,
+      backend: cfg.llmBackend,
+      chunkChars: cfg.chunkChars,
+      sampleChunkChars: cfg.sampleChunkChars,
+      maxTextChars: cfg.maxTextChars,
+      concurrency: cfg.concurrency,
+      temperature: cfg.temperature,
+      maxOutputTokens: cfg.maxOutputTokens,
+    },
+    docs: [],
+    samples: [],
+    observations: [],
+    deduped: 0,
+    llm: { calls: 0, promptTokens: 0, completionTokens: 0, lastBackend: '' },
+    errors: [],
+  };
+  const llm = args._llm;
+  progress.update({ total: docsFound.length, done: 0, stage: 'extract', message: `共 ${docsFound.length} 篇文献，开始抽取` });
+
+  for (let i = 0; i < docsFound.length; i++) {
+    const info = docsFound[i];
+    progress.update({ done: i, message: `抽取 ${i + 1}/${docsFound.length}：${info.title || path.basename(info.file)}` });
+    let doc;
+    try {
+      doc = await extractDocument(info, cfg, llm, progress.log, i);
+    } catch (err) {
+      doc = {
+        key: `${String(i + 1).padStart(2, '0')}-${safeFileName(path.basename(info.file, path.extname(info.file)))}`,
+        title: info.title || path.basename(info.file),
+        doi: info.doi || '',
+        year: info.year ?? null,
+        source: info.source || 'local_pdf',
+        file: info.file,
+        status: 'failed',
+        error: `抽取异常: ${err?.message || err}`,
+        errors: [String(err?.message || err)],
+        samples: [],
+        observations: [],
+        chunkCounts: { sample: 0, observations: 0 },
+        durationMs: 0,
+        model: llm.state.lastBackend || '',
+      };
+      progress.log(`[${doc.key}] 抽取异常: ${err?.message || err}`, 'error');
+    }
+    result.docs.push(doc);
+    result.deduped += doc.deduped || 0;
+    try {
+      writeJsonAtomic(path.join(batchDir, 'docs', `${doc.key}.json`), serializeDoc(doc));
+      result.llm = { ...llm.state };
+      const interim = { ...result, samples: [], observations: [] };
+      interim.docs = result.docs.map(serializeDoc);
+      writeJsonAtomic(path.join(batchDir, BATCH_FILES.json), interim);
+    } catch { /* non-fatal */ }
+    progress.update({ done: i + 1 });
+  }
+
+  result.llm = { ...llm.state };
+  result.errors = result.docs.filter((d) => d.status === 'failed').map((d) => `${d.title}: ${d.error || (d.errors || []).join('; ')}`);
+  const { result: finalResult, files, counts } = finalizeResult(result, batchDir, progress.log);
+  finalResult.status = 'done';
+  finalResult.finishedAt = fmtDate();
+  finalResult.durationMs = Date.now() - started;
+  writeJsonAtomic(path.join(batchDir, BATCH_FILES.json), finalResult);
+  progress.update({
+    status: 'done',
+    stage: 'finished',
+    done: docsFound.length,
+    total: docsFound.length,
+    message: `完成：${counts.samples} 样品 / ${counts.observations} 观测；输出 ${batchDir}`,
+    resultFile: path.join(batchDir, BATCH_FILES.json),
+  });
+  progress.log(`批次 ${bid} 完成：${counts.samples} 样品 / ${counts.observations} 观测，输出目录 ${batchDir}`);
+  return { ...finalResult, summary: { batchId: bid, batchDir, files, counts } };
+}

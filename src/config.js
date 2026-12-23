@@ -1,0 +1,135 @@
+// Plugin configuration schema (rendered by dsh-settings) and live-read helper.
+import fs from 'node:fs';
+import path from 'node:path';
+import os from 'node:os';
+import { pathToFileURL, fileURLToPath } from 'node:url';
+
+const PLUGIN_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const HOME = os.homedir();
+
+// Optional per-machine defaults, never committed to git. Copy
+// local.defaults.example.json to local.defaults.json and fill in your own paths
+// to avoid entering them in the Settings UI (or set them there instead).
+function loadLocalDefaults() {
+  try {
+    const raw = JSON.parse(fs.readFileSync(path.join(PLUGIN_ROOT, 'local.defaults.json'), 'utf8'));
+    const out = {};
+    for (const k of ['zoteroDataDir', 'pdfDir', 'outputDir', 'groundTruthDir']) {
+      if (raw && typeof raw[k] === 'string') out[k] = raw[k];
+    }
+    return out;
+  } catch { return {}; }
+}
+const LOCAL_DEFAULTS = loadLocalDefaults();
+const DEFAULT_ZOTERO_DIR = LOCAL_DEFAULTS.zoteroDataDir || path.join(HOME, 'Zotero');
+const DEFAULT_PDF_DIR = LOCAL_DEFAULTS.pdfDir || path.join(HOME, 'Downloads');
+const DEFAULT_OUTPUT_DIR = LOCAL_DEFAULTS.outputDir || path.join(HOME, 'psa_extract_out');
+const DEFAULT_GROUND_TRUTH_DIR = LOCAL_DEFAULTS.groundTruthDir || '';
+
+// Resolve schemastery from the profile (the plugin checkout has no node_modules of its own).
+async function loadZ() {
+  const profile = process.env.DSH_PROFILE_DIR || path.join(os.homedir(), '.dsh', 'profiles', 'desktop');
+  const candidates = [
+    '@deepseek-ai/schemastery',
+    pathToFileURL(path.join(profile, 'node_modules', '@deepseek-ai', 'schemastery', 'lib', 'index.mjs')).href,
+  ];
+  const errors = [];
+  for (const spec of candidates) {
+    try {
+      const mod = await import(spec);
+      const z = mod?.default ?? mod;
+      if (z && typeof z.object === 'function') return z;
+    } catch (err) { errors.push(`${spec}: ${err?.message || err}`); }
+  }
+  throw new Error(`无法加载 @deepseek-ai/schemastery: ${errors.join(' | ')}`);
+}
+const z = await loadZ();
+
+export const Config = z.object({
+  apiKey: z.string().default('')
+    .description('DeepSeek API Key（以 sk- 开头）。留空时若 llmBackend=auto 会改用当前对话所用的模型（不消耗 API Key）；也可用环境变量 DEEPSEEK_API_KEY。')
+    .volatile(),
+  apiBase: z.string().default('https://api.deepseek.com')
+    .description('DeepSeek API 地址。一般保持 https://api.deepseek.com（也可用兼容 OpenAI 格式的中转地址）。')
+    .volatile(),
+  model: z.string().default('deepseek-chat')
+    .description('抽取用模型名。deepseek-chat 质量与价格均衡、支持 JSON 模式；长论文场景推荐使用。')
+    .volatile(),
+  llmBackend: z.union(['auto', 'api', 'harness']).default('auto')
+    .description('调用模型的方式：auto=有 API Key 就直连 DeepSeek，否则用当前对话的模型；api=强制直连；harness=强制用当前对话模型（不花钱但走对话额度）。')
+    .volatile(),
+  harnessProvider: z.string().default('')
+    .description('harness 方式的模型提供商（留空 = 跟随当前对话模型）。一般不用填。')
+    .volatile(),
+  harnessModel: z.string().default('')
+    .description('harness 方式的模型名（留空 = 跟随当前对话模型）。一般不用填。')
+    .volatile(),
+  zoteroDataDir: z.string().default(DEFAULT_ZOTERO_DIR)
+    .description('Zotero 数据目录（含 zotero.sqlite 与 storage/）。默认 ~/Zotero；用其他库时改成对应目录。')
+    .volatile(),
+  pdfDir: z.string().default(DEFAULT_PDF_DIR)
+    .description('没有 Zotero 附件时，从这个目录（递归）扫描 PDF 文献。默认 ~/Downloads。')
+    .volatile(),
+  outputDir: z.string().default(DEFAULT_OUTPUT_DIR)
+    .description('抽取结果输出目录（每次抽取生成独立批次文件：CSV / Excel / JSON / SQLite）。默认 ~/psa_extract_out。')
+    .volatile(),
+  groundTruthDir: z.string().default(DEFAULT_GROUND_TRUTH_DIR)
+    .description('回测用金标准目录（含 PSA_全量整合_样品配方主表.csv 与 PSA_全量整合_性能观测主表.csv）。默认空，做回测前需指定。')
+    .volatile(),
+  chunkChars: z.natural().min(1500).max(30000).default(7000)
+    .description('性能观测抽取时每段正文的字符数上限（按页切分）。越小越稳但调用次数越多；默认 7000。')
+    .volatile(),
+  sampleChunkChars: z.natural().min(10000).max(120000).default(60000)
+    .description('样品配方抽取时单次送入模型的最大字符数；超过则分块抽取。默认 60000。')
+    .volatile(),
+  concurrency: z.natural().min(1).max(8).default(3)
+    .description('同时向模型发送的请求数（1-8）。默认 3；遇到限流可降到 1-2。')
+    .volatile(),
+  maxTextChars: z.natural().min(20000).max(400000).default(160000)
+    .description('单篇 PDF 最多抽取的字符数（从第 1 页起截断）；默认 160000，通常足够覆盖正文与附表。')
+    .volatile(),
+  maxDocs: z.natural().min(0).max(10000).default(0)
+    .description('一次最多抽取多少篇文献；0 = 不限制。')
+    .volatile(),
+  temperature: z.number().min(0).max(1).default(0.1)
+    .description('模型采样温度。抽取任务建议保持 0.1（更稳定、少发挥）。')
+    .volatile(),
+  maxOutputTokens: z.natural().min(1000).max(32000).default(8000)
+    .description('单次模型输出的 token 上限。表格很多时可加到 12000；默认 8000。')
+    .volatile(),
+  timeoutMs: z.natural().min(10000).max(600000).default(180000)
+    .description('单次模型请求的超时（毫秒）。默认 180000（3 分钟）。')
+    .volatile(),
+  retries: z.natural().min(0).max(5).default(2)
+    .description('模型请求失败后的重试次数。默认 2。')
+    .volatile(),
+});
+
+export const DEFAULTS = {
+  apiKey: '', apiBase: 'https://api.deepseek.com', model: 'deepseek-chat', llmBackend: 'auto',
+  harnessProvider: '', harnessModel: '', zoteroDataDir: DEFAULT_ZOTERO_DIR, pdfDir: DEFAULT_PDF_DIR,
+  outputDir: DEFAULT_OUTPUT_DIR, groundTruthDir: DEFAULT_GROUND_TRUTH_DIR,
+  chunkChars: 7000, sampleChunkChars: 60000, concurrency: 3, maxTextChars: 160000, maxDocs: 0,
+  temperature: 0.1, maxOutputTokens: 8000, timeoutMs: 180000, retries: 2,
+};
+
+export function unwrap(value) {
+  if (value && typeof value === 'object' && typeof value.get === 'function') {
+    try { return value.get(); } catch { return undefined; }
+  }
+  return value;
+}
+
+export function readConfig(section = {}) {
+  const out = {};
+  for (const key of Object.keys(DEFAULTS)) {
+    const raw = unwrap(section?.[key]);
+    out[key] = raw === undefined || raw === null ? DEFAULTS[key] : raw;
+  }
+  for (const key of ['chunkChars', 'sampleChunkChars', 'concurrency', 'maxTextChars', 'maxDocs', 'maxOutputTokens', 'timeoutMs', 'retries']) {
+    const n = Number(out[key]);
+    out[key] = Number.isFinite(n) ? n : DEFAULTS[key];
+  }
+  out.temperature = Number.isFinite(Number(out.temperature)) ? Number(out.temperature) : DEFAULTS.temperature;
+  return out;
+}
