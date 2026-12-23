@@ -1,8 +1,8 @@
 {
   "name": "@local/psa-lit-extractor",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
-  "description": "从压敏胶文献 PDF 抽取配方/工艺与性能数据，输出独立批次表（CSV/Excel/JSON/SQLite），支持按金标准库回测。",
+  "description": "从压敏胶文献 PDF 抽取配方/工艺与性能数据（含读图估值 + 像素数字化校准），输出独立批次表（CSV/Excel/JSON/SQLite），支持按金标准库回测。",
   "type": "module",
   "main": "index.js",
   "exports": {

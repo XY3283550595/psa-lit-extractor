@@ -103,6 +103,18 @@ export const Config = z.object({
   retries: z.natural().min(0).max(5).default(2)
     .description('模型请求失败后的重试次数。默认 2。')
     .volatile(),
+  extractFigures: z.boolean().default(true)
+    .description('是否读取数据图（曲线图/柱状图/散点图）中的数值并写入观测（data_level=figure，is_estimated=true，证据=图注原文）。需要模型支持图片输入（harness 跟随当前多模态模型即可）；false 则跳过读图。')
+    .volatile(),
+  figureMaxPages: z.natural().min(0).max(60).default(10)
+    .description('每篇文献最多读取多少个含图注页面（从前往后取）。0 = 不读图。默认 10。')
+    .volatile(),
+  figureScale: z.number().min(1).max(4).default(2.2)
+    .description('含图页面渲染成 PNG 的缩放倍率（越大越清晰、上传字节越多）。默认 2.2。')
+    .volatile(),
+  figureMaxTokens: z.natural().min(1500).max(16000).default(4000)
+    .description('单页读图时模型输出的 token 上限。默认 4000；图中数据点很多时可加到 8000。')
+    .volatile(),
 });
 
 export const DEFAULTS = {
@@ -111,6 +123,7 @@ export const DEFAULTS = {
   outputDir: DEFAULT_OUTPUT_DIR, groundTruthDir: DEFAULT_GROUND_TRUTH_DIR,
   chunkChars: 7000, sampleChunkChars: 60000, concurrency: 3, maxTextChars: 160000, maxDocs: 0,
   temperature: 0.1, maxOutputTokens: 8000, timeoutMs: 180000, retries: 2,
+  extractFigures: true, figureMaxPages: 10, figureScale: 2.2, figureMaxTokens: 4000,
 };
 
 export function unwrap(value) {
@@ -126,7 +139,7 @@ export function readConfig(section = {}) {
     const raw = unwrap(section?.[key]);
     out[key] = raw === undefined || raw === null ? DEFAULTS[key] : raw;
   }
-  for (const key of ['chunkChars', 'sampleChunkChars', 'concurrency', 'maxTextChars', 'maxDocs', 'maxOutputTokens', 'timeoutMs', 'retries']) {
+  for (const key of ['chunkChars', 'sampleChunkChars', 'concurrency', 'maxTextChars', 'maxDocs', 'maxOutputTokens', 'timeoutMs', 'retries', 'figureMaxPages', 'figureScale', 'figureMaxTokens']) {
     const n = Number(out[key]);
     out[key] = Number.isFinite(n) ? n : DEFAULTS[key];
   }

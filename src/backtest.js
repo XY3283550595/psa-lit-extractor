@@ -1,6 +1,6 @@
 // Backtest: compare a new extraction batch against the existing gold library.
 // Matching is DOI + property family + unit + peel angle/substrate + tack test type + numeric tolerance.
-// One-to-one greedy assignment; non-physical gold values (negative moduli / molar masses / ...)
+// One-to-one optimal assignment (max cardinality, then min total relative error); non-physical gold values (negative moduli / molar masses / ...)
 // are excluded from the valid denominator (negative Tg/Td are physical and kept).
 import fs from 'node:fs';
 import os from 'node:os';
@@ -86,6 +86,17 @@ export function tackTestClass(prop) {
 }
 
 // Stricter compatibility than matchCompatible: separates contact-angle substrates and tack test types.
+// Soft data-level preference: gold "图像估值/表格级/正文" vs ours "figure/table/text".
+// Used only as a tie-breaker inside the one-to-one assignment, never as a hard filter.
+function dataLevelClass(v) {
+  const s = String(v || '').trim().toLowerCase();
+  if (!s) return '';
+  if (/图像|图估|image|figure|fig\b|chart|digit/.test(s)) return 'figure';
+  if (/表格|table|tab\b/.test(s)) return 'table';
+  if (/正文|text|prose|body|narrative/.test(s)) return 'text';
+  return '';
+}
+
 export function backtestCompatible(gold, ours) {
   const base = matchCompatible(gold, ours);
   if (!base.compatible) return base;
@@ -245,19 +256,68 @@ export function runBacktest(opts = {}) {
       const diff = Math.abs(ov - gv);
       const tol = Math.max(absTol, relTol * Math.abs(gv));
       if (diff > tol) continue;
-      candidates.push({ g, o, diff, rel: diff / Math.max(Math.abs(gv), 1e-9), tol });
+      const gl = dataLevelClass(g.data_level), ol = dataLevelClass(o.data_level);
+      // Prefer same-level pairings (figure↔figure, table↔table, text↔text) when several
+      // gold rows compete for the same observation; a wrong-level match is still allowed.
+      const levelPenalty = gl && ol && gl !== ol ? Math.max(relTol, 0.05) : 0;
+      candidates.push({ g, o, diff, rel: diff / Math.max(Math.abs(gv), 1e-9), tol, score: diff / Math.max(Math.abs(gv), 1e-9) + levelPenalty });
     }
   }
-  candidates.sort((a, b) => a.rel - b.rel || a.diff - b.diff);
-  const usedG = new Set();
-  const usedO = new Set();
+  // Optimal one-to-one assignment per DOI: maximize the number of matched gold rows, then
+  // minimize total relative error. A plain greedy pass can steal the only candidate of
+  // another gold row (e.g. two gold rows near the same value), understating recall.
   const matches = [];
+  const candByDoi = new Map();
   for (const c of candidates) {
-    if (usedG.has(c.g) || usedO.has(c.o)) continue;
-    usedG.add(c.g);
-    usedO.add(c.o);
-    matches.push(c);
+    const k = normalizeDoi(c.g.doi);
+    if (!candByDoi.has(k)) candByDoi.set(k, []);
+    candByDoi.get(k).push(c);
   }
+  const BIG = 1e6;
+  for (const list of candByDoi.values()) {
+    const gList = [...new Set(list.map((c) => c.g))];
+    const oList = [...new Set(list.map((c) => c.o))];
+    const gi = new Map(gList.map((g, i) => [g, i]));
+    const oi = new Map(oList.map((o, i) => [o, i]));
+    const n = Math.max(gList.length, oList.length);
+    const cost = Array.from({ length: n }, () => new Array(n).fill(BIG));
+    const pair = new Map();
+    for (const c of list) {
+      const i = gi.get(c.g), j = oi.get(c.o);
+      const key = i * n + j;
+      if (!pair.has(key) || c.score < pair.get(key).c.score) pair.set(key, { c, i, j });
+    }
+    for (const { c, i, j } of pair.values()) cost[i][j] = c.score;
+    // Hungarian algorithm (min-cost assignment) on the padded square matrix; BIG = forbidden.
+    const u = new Array(n + 1).fill(0), v = new Array(n + 1).fill(0), p = new Array(n + 1).fill(0), way = new Array(n + 1).fill(0);
+    for (let i = 1; i <= n; i++) {
+      p[0] = i;
+      let j0 = 0;
+      const minv = new Array(n + 1).fill(Infinity);
+      const used = new Array(n + 1).fill(false);
+      do {
+        used[j0] = true;
+        const i0 = p[j0];
+        let delta = Infinity, j1 = 0;
+        for (let j = 1; j <= n; j++) if (!used[j]) {
+          const cur = cost[i0 - 1][j - 1] - u[i0] - v[j];
+          if (cur < minv[j]) { minv[j] = cur; way[j] = j0; }
+          if (minv[j] < delta) { delta = minv[j]; j1 = j; }
+        }
+        for (let j = 0; j <= n; j++) if (used[j]) { u[p[j]] += delta; v[j] -= delta; } else minv[j] -= delta;
+        j0 = j1;
+      } while (p[j0] !== 0);
+      do { const j1 = way[j0]; p[j0] = p[j1]; j0 = j1; } while (j0);
+    }
+    for (let j = 1; j <= n; j++) {
+      const i = p[j] - 1, o = j - 1;
+      if (i < 0 || i >= gList.length || o >= oList.length) continue;
+      if (cost[i][o] >= BIG) continue;
+      const c = pair.get(i * n + o);
+      if (c) matches.push(c.c);
+    }
+  }
+  matches.sort((a, b) => a.rel - b.rel || a.diff - b.diff);
   const matchedGold = new Set(matches.map((m) => m.g));
 
   // ---- metrics ----

@@ -11,6 +11,7 @@ import {
 } from './util.js';
 import { writeBatchFiles, writeJsonAtomic, BATCH_FILES } from './export.js';
 import { SAMPLE_SYSTEM, sampleUser, OBS_SYSTEM, obsUser } from './prompts.js';
+import { extractFigureObservations } from './figures.js';
 
 // ---------- helpers ----------
 function asStr(v, max = 3000) {
@@ -539,7 +540,8 @@ export async function extractDocument(docInfo, cfg, llm, log, docIndex = 0) {
     zoteroKey: docInfo.zoteroKey || '',
     status: 'pending',
     errors: [],
-    chunkCounts: { sample: 0, observations: 0 },
+    chunkCounts: { sample: 0, observations: 0, figures: 0 },
+    figureReport: null,
     pages: [],
     samples: [],
     observations: [],
@@ -671,6 +673,18 @@ export async function extractDocument(docInfo, cfg, llm, log, docIndex = 0) {
     });
   }
 
+  // Pass C: figures (vision). Render figure-caption pages and read chart data points.
+  const pageTextByPage = new Map(pages.map((p) => [p.num, p.text || '']));
+  try {
+    const figRes = await extractFigureObservations({ doc, cfg, llm, log, sampleLabels, pageTextByPage });
+    allObs.push(...figRes.observations);
+    doc.figureReport = figRes.report;
+    doc.chunkCounts.figures = figRes.report.observations;
+  } catch (err) {
+    doc.errors.push(`figures: ${err?.message || err}`);
+    log(`[${doc.key}] 读图阶段失败（继续）: ${err?.message || err}`, 'warn');
+  }
+
   // Repair peel observations whose table omitted the unit (or wrote bare "N") when the
   // document itself uses N/25 mm ("N.25 mm-1" / "N/25 mm") elsewhere.
   if (docHints.hasN25) {
@@ -744,7 +758,7 @@ export async function extractDocument(docInfo, cfg, llm, log, docIndex = 0) {
     if (v.verified && v.page !== o.page) o.page = v.page;
     const flags = [];
     if (!v.verified) flags.push('unverified');
-    if (o.is_estimated) flags.push('model_predicted');
+    if (o.is_estimated) flags.push(o.data_level === 'figure' ? 'figure_read' : 'model_predicted');
     if (o._conversionNote) flags.push('unit_check');
     if (!o.unit_original) flags.push('unit_missing');
     if (o.value_standard === null) flags.push('no_standard_value');

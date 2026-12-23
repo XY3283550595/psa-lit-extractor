@@ -3,7 +3,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { Config, readConfig } from './src/config.js';
-import { batchId, makeLogger, fmtDate } from './src/util.js';
+import { batchId, makeLogger, fmtDate, BUILD_MARK } from './src/util.js';
 import { createLlm } from './src/llm.js';
 import {
   listLibrary, discoverDocs, runExtraction, readProgress,
@@ -78,6 +78,7 @@ function buildExtractTool(ctx, getCfg) {
         model: { type: 'string', description: 'Override model name for this run (API mode).' },
         concurrency: { type: 'integer', description: 'Parallel model requests 1-8.' },
         wait: { type: 'boolean', description: 'true/false. false returns immediately and runs in background.' },
+        figures: { type: 'boolean', description: 'Read data points from charts/figures via page rendering + a vision model (default: plugin config extractFigures). Set false to skip figure extraction.' },
         overwrite: { type: 'boolean', description: 'Allow reusing an existing batchId with result.json.' },
       },
     },
@@ -87,6 +88,7 @@ function buildExtractTool(ctx, getCfg) {
       const base = getCfg();
       const cfg = { ...base };
       try {
+        if (args.figures !== undefined) cfg.extractFigures = args.figures === true;
         if (args.backend) cfg.llmBackend = String(args.backend);
         if (args.model) cfg.model = String(args.model);
         if (args.concurrency !== undefined) cfg.concurrency = Math.max(1, Math.min(8, Number(args.concurrency) || 3));
@@ -373,6 +375,7 @@ const SCHEMA_TOOL = {
     `文献表列: ${(v.docColumns || []).join(', ')}`,
     `批次文件: ${Object.entries(v.batchFiles || {}).map(([k, x]) => `${k}=${x}`).join('; ')}`,
     `匹配规则: ${(v.matchingRules || []).join('；')}`,
+    `构建标记: ${v.buildMark}`,
   ]) },
   timeoutMs: 60000,
   async execute() {
@@ -382,6 +385,7 @@ const SCHEMA_TOOL = {
       sampleColumns: SAMPLE_COLUMNS,
       observationColumns: OBSERVATION_COLUMNS,
       docColumns: DOC_COLUMNS,
+      buildMark: BUILD_MARK,
       batchFiles: { ...BATCH_FILES, xlsx: `PSA_<batch>.xlsx`, sqlite: `PSA_<batch>.sqlite` },
       matchingRules: [
         '同 DOI（忽略大小写、去 https://doi.org/ 前缀）',
