@@ -1,4 +1,5 @@
 // Shared utilities: CSV, JSON repair, text normalization, atomic writes, concurrency.
+export const BUILD_MARK = 'fig-2-marker';
 
 export function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -225,7 +226,7 @@ export function salvageJsonText(text) {
   if (!s) return null;
   const clean = s.replace(/^```(?:json)?\s*/i, '').replace(/```\s*$/, '');
   try { JSON.parse(clean); return clean; } catch { /* truncated */ }
-  const m = clean.match(/"(observations|samples|items)"\s*:\s*\[/);
+  const m = clean.match(/"(observations|samples|items|figures)"\s*:\s*\[/);
   if (!m) return null;
   const start = m.index + m[0].length;
   let depth = 0;

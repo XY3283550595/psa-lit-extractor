@@ -17,15 +17,24 @@ function backendFor(cfg) {
   return key ? 'api' : 'harness';
 }
 
-async function directChat(cfg, { system, user, json, maxTokens }) {
+async function directChat(cfg, { system, user, json, maxTokens, images }) {
   const apiKey = cfg.apiKey || process.env.DEEPSEEK_API_KEY || '';
   if (!apiKey) throw new ModelCallError('DeepSeek API Key 未配置');
   const url = `${String(cfg.apiBase || 'https://api.deepseek.com').replace(/\/+$/, '')}/chat/completions`;
+  const userContent = images && images.length
+    ? [
+        { type: 'text', text: user },
+        ...images.map((img) => ({
+          type: 'image_url',
+          image_url: { url: `data:${img.mediaType || 'image/png'};base64,${Buffer.from(img.data).toString('base64')}` },
+        })),
+      ]
+    : user;
   const body = {
     model: cfg.model || 'deepseek-chat',
     messages: [
       { role: 'system', content: system || 'You are a careful scientific data extraction assistant. Reply with JSON only.' },
-      { role: 'user', content: user },
+      { role: 'user', content: userContent },
     ],
     temperature: Number.isFinite(Number(cfg.temperature)) ? Number(cfg.temperature) : 0.1,
     max_tokens: maxTokens || cfg.maxOutputTokens || 8000,
@@ -71,11 +80,11 @@ async function directChat(cfg, { system, user, json, maxTokens }) {
   return { text: content, usage: data?.usage ?? null, provider: 'deepseek-api', model: body.model };
 }
 
-function plainMessage(role, text) {
-  return { role, content: [{ type: 'text', text }] };
+function plainMessage(role, text, extraBlocks = []) {
+  return { role, content: [{ type: 'text', text }, ...extraBlocks] };
 }
 
-async function harnessChat(ctx, cfg, { system, user, maxTokens }) {
+async function harnessChat(ctx, cfg, { system, user, maxTokens, images }) {
   const llm = ctx?.get?.('llm') ?? ctx?.llm;
   if (!llm || typeof llm.stream !== 'function') throw new ModelCallError('当前 harness 未提供 llm 服务；请改用 DeepSeek API Key（在插件设置里填写）');
   const adm = ctx?.get?.('agentDefaultModel') ?? ctx?.agentDefaultModel;
@@ -84,9 +93,30 @@ async function harnessChat(ctx, cfg, { system, user, maxTokens }) {
   const provider = cfg.harnessProvider || selection.provider;
   const model = cfg.harnessModel || selection.model;
   if (!provider || !model) throw new ModelCallError('无法确定当前对话模型；请在插件设置里填写 DeepSeek API Key，或在 harnessProvider / harnessModel 指定模型');
+  // Image inputs (figure reading): save each PNG as a host attachment and attach it as an image block.
+  const imageBlocks = [];
+  if (images && images.length) {
+    const attachments = ctx?.get?.('attachments');
+    if (!attachments || typeof attachments.saveImage !== 'function') {
+      throw new ModelCallError('当前 harness 不支持图片附件（无法读图）；请在插件设置里配置支持视觉输入的模型/API');
+    }
+    const limits = attachments.imageLimits || {};
+    const maxBytes = Math.min(Number(limits.maxImageBytes) || Infinity, Number(limits.maxMessageImageBytes) || Infinity);
+    for (const img of images) {
+      if (img.data?.length > maxBytes) {
+        throw new ModelCallError(`图片 ${img.name || ''} 超过 host 限制（${img.data.length} > ${maxBytes} bytes）；请调小 figureScale`);
+      }
+      const ref = await attachments.saveImage({
+        data: new Uint8Array(img.data),
+        mediaType: img.mediaType || 'image/png',
+        name: img.name || 'figure-page.png',
+      });
+      imageBlocks.push({ type: 'image', attachment: ref });
+    }
+  }
   const messages = [];
   if (system) messages.push(plainMessage('system', system));
-  messages.push(plainMessage('user', user));
+  messages.push(plainMessage('user', user, imageBlocks));
   const runStream = async (extra) => {
     const options = {
       provider,
@@ -136,7 +166,7 @@ async function harnessChat(ctx, cfg, { system, user, maxTokens }) {
 
 export function createLlm(ctx, cfg, log = makeLogger()) {
   const state = { calls: 0, promptTokens: 0, completionTokens: 0, lastBackend: '' };
-  async function complete({ system, user, json = true, maxTokens, label = '' }) {
+  async function complete({ system, user, json = true, maxTokens, label = '', images = null }) {
     const backend = backendFor(cfg);
     let lastErr;
     const attempts = 1 + Math.max(0, Number(cfg.retries) || 0);
@@ -147,14 +177,14 @@ export function createLlm(ctx, cfg, log = makeLogger()) {
         let result;
         if (backend === 'api') {
           try {
-            result = await directChat(cfg, { system, user, json, maxTokens });
+            result = await directChat(cfg, { system, user, json, maxTokens, images });
           } catch (err) {
             if (json && err instanceof ModelCallError && /unsupported response_format/i.test(err.message)) {
-              result = await directChat({ ...cfg }, { system, user, json: false, maxTokens });
+              result = await directChat({ ...cfg }, { system, user, json: false, maxTokens, images });
             } else throw err;
           }
         } else {
-          result = await harnessChat(ctx, cfg, { system, user, maxTokens });
+          result = await harnessChat(ctx, cfg, { system, user, maxTokens, images });
         }
         state.lastBackend = result.provider + '/' + result.model;
         if (result.usage) {
