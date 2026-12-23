@@ -1,0 +1,7 @@
+# Bundle patch for @local/psa-lit-extractor: inserts one host plugin row.
+# The row is a bare plugin by package name; its host half registers the
+# psa_library / psa_extract / psa_status / psa_backtest / psa_export / psa_schema tools.
+- insert:
+    - id: psa-lit-extractor
+      name: '@local/psa-lit-extractor'
+      config: {}

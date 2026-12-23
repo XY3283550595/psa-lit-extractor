@@ -1,0 +1,31 @@
+{
+  "name": "@local/psa-lit-extractor",
+  "version": "0.1.0",
+  "private": true,
+  "description": "从压敏胶文献 PDF 抽取配方/工艺与性能数据，输出独立批次表（CSV/Excel/JSON/SQLite），支持按金标准库回测。",
+  "type": "module",
+  "main": "index.js",
+  "exports": {
+    ".": "./index.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.js",
+    "src/**/*.js",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "icon.svg",
+    "README.md"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "icon": "./icon.svg",
+  "engines": {
+    "node": ">=22"
+  }
+}
