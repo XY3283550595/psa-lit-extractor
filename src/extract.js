@@ -12,6 +12,7 @@ import {
 import { writeBatchFiles, writeJsonAtomic, BATCH_FILES } from './export.js';
 import { SAMPLE_SYSTEM, sampleUser, OBS_SYSTEM, obsUser } from './prompts.js';
 import { extractFigureObservations } from './figures.js';
+import { docCacheKey, readCachedDoc, writeCachedDoc } from './cache.js';
 
 // ---------- helpers ----------
 function asStr(v, max = 3000) {
@@ -72,6 +73,29 @@ function splitText(text, maxChars) {
   }
   if (rest.trim()) pieces.push(rest.trim());
   return pieces;
+}
+
+// Back matter (reference lists, bibliographies, acknowledgements) never carries formulation or
+// property data, so drop it before chunking. Page objects keep their original numbers (text may
+// become empty) so figure detection and evidence verification still see the complete document.
+const BACK_MATTER_HEADING = /^[ \t]*(?:\d{1,2}\.?[ \t]*)?(?:References|REFERENCES|Bibliography|BIBLIOGRAPHY|Literature\s+cited|Acknowledg(?:e)?ments?|ACKNOWLEDG(?:E)?MENTS?|参考文献|致谢)[ \t]*:?[ \t]*$/m;
+
+export function stripBackMatter(pages) {
+  const out = [];
+  let stopped = false;
+  for (const p of pages || []) {
+    const text = String(p.text || '');
+    if (stopped) { out.push({ ...p, text: '' }); continue; }
+    BACK_MATTER_HEADING.lastIndex = 0;
+    const m = BACK_MATTER_HEADING.exec(text);
+    if (m) {
+      out.push({ ...p, text: text.slice(0, m.index).trimEnd() });
+      stopped = true;
+    } else {
+      out.push({ ...p, text });
+    }
+  }
+  return out;
 }
 
 export function chunkPages(pages, maxChars) {
@@ -296,10 +320,10 @@ async function askJson(llm, { system, user, label, expectKey, log }) {
 }
 
 // ---------- library discovery ----------
-export function listLibrary(cfg) {
+export async function listLibrary(cfg) {
   const out = { zotero: null, pdfDir: null };
   try {
-    const items = readZoteroItems(cfg.zoteroDataDir, { withPdfsOnly: false });
+    const items = await readZoteroItems(cfg.zoteroDataDir, { withPdfsOnly: false });
     const withPdfs = items.filter((it) => it.pdfs.length > 0);
     out.zotero = {
       dataDir: cfg.zoteroDataDir,
@@ -321,7 +345,7 @@ export function listLibrary(cfg) {
   return out;
 }
 
-export function discoverDocs(cfg, opts = {}) {
+export async function discoverDocs(cfg, opts = {}) {
   const { paths = [], dirs = [], source = 'auto', doi = '', limit = 0, tag = '' } = opts;
   const docs = [];
   const seen = new Set();
@@ -360,7 +384,7 @@ export function discoverDocs(cfg, opts = {}) {
   } else {
     if (source === 'zotero' || source === 'auto') {
       try {
-        const items = readZoteroItems(cfg.zoteroDataDir, { withPdfsOnly: true });
+        const items = await readZoteroItems(cfg.zoteroDataDir, { withPdfsOnly: true });
         for (const it of items) {
           for (const pdf of it.pdfs) {
             add(pdf, {
@@ -578,9 +602,23 @@ export async function extractDocument(docInfo, cfg, llm, log, docIndex = 0) {
   const pages = truncatePages(rawPages, cfg.maxTextChars);
   doc.pages = pages;
   const docHints = buildDocHints(pages);
+  // Chunking input: drop references / acknowledgements (doc.pages keeps the full text for
+  // evidence verification and figure detection).
+  const contentPages = cfg.skipBackMatter === false ? pages : stripBackMatter(pages);
+  let trimmedPages = 0;
+  let trimmedChars = 0;
+  for (let k = 0; k < pages.length; k++) {
+    const before = (pages[k].text || '').length;
+    const after = (contentPages[k].text || '').length;
+    if (after < before) { trimmedPages++; trimmedChars += before - after; }
+  }
+  if (trimmedChars > 0) {
+    doc.backMatter = { pages: trimmedPages, chars: trimmedChars };
+    log(`[${doc.key}] 跳过参考文献/致谢等文末内容：${trimmedPages} 页 / ${trimmedChars} 字符`);
+  }
 
   // Pass A: samples / formulations
-  const sampleChunks = chunkPages(pages, cfg.sampleChunkChars);
+  const sampleChunks = chunkPages(contentPages, cfg.sampleChunkChars);
   doc.chunkCounts.sample = sampleChunks.length;
   const sampleLabels = [];
   const sampleByKey = new Map();
@@ -637,7 +675,7 @@ export async function extractDocument(docInfo, cfg, llm, log, docIndex = 0) {
   doc.samples = [...sampleByKey.values()].sort((a, b) => (a._order ?? 0) - (b._order ?? 0));
 
   // Pass B: observations
-  const obsChunks = chunkPages(pages, cfg.chunkChars);
+  const obsChunks = chunkPages(contentPages, cfg.chunkChars);
   doc.chunkCounts.observations = obsChunks.length;
   const allObs = [];
   if (obsChunks.length) {
@@ -938,6 +976,52 @@ function serializeDoc(doc) {
   return clone;
 }
 
+function docKeyFor(info, docIndex, doi) {
+  const slugBase = (doi || path.basename(info.file, path.extname(info.file))).replace(/[^a-zA-Z0-9._-]+/g, '_').slice(0, 48) || 'doc';
+  return `${String(docIndex + 1).padStart(2, '0')}-${slugBase}`;
+}
+
+function makeCachePayload(doc, key) {
+  return {
+    key,
+    doc: serializeDoc(doc),
+    samplesMeta: (doc.samples || []).map((s) => ({ _verify: s._verify })),
+  };
+}
+
+// Rebuild a live doc from a cache payload: re-key it for its position in this batch and re-link
+// observations to their samples (assignIds relies on the _sample object reference and on
+// samples[]._verify, neither of which is part of the serialized doc).
+function restoreCachedDoc(payload, info, docIndex) {
+  const base = payload.doc || {};
+  const doc = { ...base };
+  // Keep the slug the fresh extraction used (DOI when known, file name otherwise) and only
+  // renumber the position prefix so docs stay in the requested order.
+  const stored = /^\d+-(.+)$/.exec(String(base.key || ''));
+  const slug = stored ? stored[1] : docKeyFor(info, docIndex, '').replace(/^\d+-/, '');
+  doc.key = `${String(docIndex + 1).padStart(2, '0')}-${slug}`;
+  doc.source = info.source || base.source || 'local_pdf';
+  doc.file = info.file;
+  doc.zoteroKey = info.zoteroKey || '';
+  const samples = (Array.isArray(base.samples) ? base.samples : []).map((s) => ({ ...s }));
+  const meta = Array.isArray(payload.samplesMeta) ? payload.samplesMeta : [];
+  samples.forEach((s, i) => { if (meta[i] && meta[i]._verify !== undefined) s._verify = meta[i]._verify; });
+  const byLabel = new Map(samples.map((s) => [s.sample_label, s]));
+  const observations = [];
+  for (const raw of Array.isArray(base.observations) ? base.observations : []) {
+    const o = { ...raw };
+    const s = byLabel.get(o.sample_label) || samples.find((x) => normLabel(x.sample_label || '') === normLabel(o.sample_label || ''));
+    if (!s) continue;
+    o._sample = s;
+    observations.push(o);
+  }
+  doc.samples = samples;
+  doc.observations = observations;
+  doc.fromCache = true;
+  doc.durationMs = 0;
+  return doc;
+}
+
 function finalizeResult(result, batchDir, log) {
   assignIds(result);
   const out = { ...result, docs: result.docs.map((d) => serializeDoc(d)), files: [] };
@@ -960,7 +1044,7 @@ export async function runExtraction({ cfg, args = {}, log = makeLogger(), batchO
   progress.update({ stage: 'discover', message: '扫描文献来源…' });
 
   const limit = args.limit !== undefined && args.limit !== null && args.limit !== '' ? Number(args.limit) : (Number(cfg.maxDocs) || 0);
-  const docsFound = discoverDocs(cfg, { paths: args.paths, dirs: args.dirs, source: args.source, doi: args.doi, tag: args.tag, limit });
+  const docsFound = await discoverDocs(cfg, { paths: args.paths, dirs: args.dirs, source: args.source, doi: args.doi, tag: args.tag, limit });
   if (!docsFound.length) {
     progress.update({ status: 'failed', stage: 'discover', message: '未找到任何 PDF 文献。请检查 Zotero 数据目录/PDF 目录，或用 paths / dirs 指定本地 PDF 文件或文件夹。' });
     throw new Error('未找到任何 PDF 文献。可先调用 psa_library 检查 Zotero 与 PDF 目录，或用 paths / dirs 指定本地 PDF 文件或文件夹。');
@@ -992,35 +1076,70 @@ export async function runExtraction({ cfg, args = {}, log = makeLogger(), batchO
     errors: [],
   };
   const llm = args._llm;
-  progress.update({ total: docsFound.length, done: 0, stage: 'extract', message: `共 ${docsFound.length} 篇文献，开始抽取` });
+  const docConcurrency = Math.max(1, Math.min(8, Math.floor(Number(args.docConcurrency ?? cfg.docConcurrency) || 1)));
+  const useCache = args.cache !== false && cfg.cache !== false;
+  result.config.docConcurrency = docConcurrency;
+  result.config.cache = useCache;
+  result.config.figureBatch = cfg.figureBatch !== false;
+  result.config.skipBackMatter = cfg.skipBackMatter !== false;
+  progress.update({ total: docsFound.length, done: 0, stage: 'extract', message: `共 ${docsFound.length} 篇文献，开始抽取（文献并发 ${docConcurrency}${useCache ? '，启用缓存' : ''}）` });
 
-  for (let i = 0; i < docsFound.length; i++) {
-    const info = docsFound[i];
-    progress.update({ done: i, message: `抽取 ${i + 1}/${docsFound.length}：${info.title || path.basename(info.file)}` });
-    let doc;
+  const docsOut = new Array(docsFound.length).fill(null);
+  let completed = 0;
+  let cacheHits = 0;
+  let cacheSaved = 0;
+
+  const makeFailedDoc = (info, i, err) => ({
+    key: docKeyFor(info, i, info.doi || ''),
+    title: info.title || path.basename(info.file),
+    doi: info.doi || '',
+    year: info.year ?? null,
+    source: info.source || 'local_pdf',
+    file: info.file,
+    status: 'failed',
+    error: `抽取异常: ${err?.message || err}`,
+    errors: [String(err?.message || err)],
+    samples: [],
+    observations: [],
+    chunkCounts: { sample: 0, observations: 0, figures: 0 },
+    durationMs: 0,
+    model: llm.state.lastBackend || '',
+  });
+
+  await mapLimit(docsFound.map((info, i) => ({ info, i })), docConcurrency, async ({ info, i }) => {
+    progress.update({ message: `抽取 ${i + 1}/${docsFound.length}：${info.title || path.basename(info.file)}` });
+    let doc = null;
     try {
-      doc = await extractDocument(info, cfg, llm, progress.log, i);
+      let cacheKey = '';
+      if (useCache) {
+        try {
+          cacheKey = docCacheKey(info.file, cfg);
+          const cached = readCachedDoc(baseDir, cacheKey);
+          if (cached) {
+            doc = restoreCachedDoc(cached, info, i);
+            cacheHits++;
+            progress.log(`[${doc.key}] 命中缓存，跳过模型调用：${(doc.samples || []).length} 样品 / ${(doc.observations || []).length} 观测`);
+          }
+        } catch (err) {
+          progress.log(`[${String(i + 1).padStart(2, '0')}] 读取缓存失败（改为重新抽取）: ${err?.message || err}`, 'warn');
+          doc = null;
+        }
+      }
+      if (!doc) {
+        doc = await extractDocument(info, cfg, llm, progress.log, i);
+        if (useCache && doc && doc.status === 'done' && !(doc.errors || []).length) {
+          cacheKey = cacheKey || docCacheKey(info.file, cfg);
+          if (writeCachedDoc(baseDir, cacheKey, makeCachePayload(doc, cacheKey))) cacheSaved++;
+        }
+      }
     } catch (err) {
-      doc = {
-        key: `${String(i + 1).padStart(2, '0')}-${safeFileName(path.basename(info.file, path.extname(info.file)))}`,
-        title: info.title || path.basename(info.file),
-        doi: info.doi || '',
-        year: info.year ?? null,
-        source: info.source || 'local_pdf',
-        file: info.file,
-        status: 'failed',
-        error: `抽取异常: ${err?.message || err}`,
-        errors: [String(err?.message || err)],
-        samples: [],
-        observations: [],
-        chunkCounts: { sample: 0, observations: 0 },
-        durationMs: 0,
-        model: llm.state.lastBackend || '',
-      };
+      doc = makeFailedDoc(info, i, err);
       progress.log(`[${doc.key}] 抽取异常: ${err?.message || err}`, 'error');
     }
-    result.docs.push(doc);
+    docsOut[i] = doc;
     result.deduped += doc.deduped || 0;
+    completed++;
+    result.docs = docsOut.filter(Boolean);
     try {
       writeJsonAtomic(path.join(batchDir, 'docs', `${doc.key}.json`), serializeDoc(doc));
       result.llm = { ...llm.state };
@@ -1028,10 +1147,11 @@ export async function runExtraction({ cfg, args = {}, log = makeLogger(), batchO
       interim.docs = result.docs.map(serializeDoc);
       writeJsonAtomic(path.join(batchDir, BATCH_FILES.json), interim);
     } catch { /* non-fatal */ }
-    progress.update({ done: i + 1 });
-  }
+    progress.update({ done: completed });
+  });
 
   result.llm = { ...llm.state };
+  result.cache = { enabled: useCache, hits: cacheHits, misses: docsFound.length - cacheHits, saved: cacheSaved };
   result.errors = result.docs.filter((d) => d.status === 'failed').map((d) => `${d.title}: ${d.error || (d.errors || []).join('; ')}`);
   const { result: finalResult, files, counts } = finalizeResult(result, batchDir, progress.log);
   finalResult.status = 'done';
@@ -1043,7 +1163,7 @@ export async function runExtraction({ cfg, args = {}, log = makeLogger(), batchO
     stage: 'finished',
     done: docsFound.length,
     total: docsFound.length,
-    message: `完成：${counts.samples} 样品 / ${counts.observations} 观测；输出 ${batchDir}`,
+    message: `完成：${counts.samples} 样品 / ${counts.observations} 观测；输出 ${batchDir}${cacheHits ? `（缓存命中 ${cacheHits}/${docsFound.length} 篇）` : ''}`,
     resultFile: path.join(batchDir, BATCH_FILES.json),
   });
   progress.log(`批次 ${bid} 完成：${counts.samples} 样品 / ${counts.observations} 观测，输出目录 ${batchDir}`);

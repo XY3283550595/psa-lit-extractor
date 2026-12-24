@@ -51,6 +51,7 @@ function renderExtractResult(value) {
   L.push(`批次目录: ${value.batchDir}`);
   L.push(`样品: ${value.counts?.samples ?? value.samples?.length ?? 0}；观测: ${value.counts?.observations ?? value.observations?.length ?? 0}`);
   L.push(`模型调用: ${value.llm?.calls ?? 0} 次；后端: ${value.llm?.lastBackend || '—'}；token: prompt ${value.llm?.promptTokens ?? 0} / completion ${value.llm?.completionTokens ?? 0}`);
+  if (value.cache?.enabled) L.push(`缓存: 命中 ${value.cache.hits ?? 0} / 共 ${(value.cache.hits ?? 0) + (value.cache.misses ?? 0)} 篇（未命中 ${value.cache.misses ?? 0} 篇实际调用模型）`);
   if (value.errors?.length) L.push(`失败/告警: ${value.errors.length} 条：${value.errors.slice(0, 5).join(' | ')}`);
   if (value.files) {
     L.push(`文件: ${Object.values(value.files).join(' | ')}`);
@@ -62,7 +63,7 @@ function renderExtractResult(value) {
 function buildExtractTool(ctx, getCfg) {
   return {
     name: 'psa_extract',
-    description: 'Extract PSA samples (formulation/process) and numeric property observations from local PDF literature into an independent batch (CSV/Excel/JSON/SQLite), with evidence quote + page per value. Default waits for completion; set wait=false for a long run, then poll psa_status. Args: paths[] (explicit PDF files or folders), dirs[] (folders scanned recursively for PDFs), source (auto|zotero|pdf_dir), doi, tag, limit, outputDir, batchId, backend (auto|api|harness), model, concurrency, wait, overwrite. Local inputs (paths/dirs) skip Zotero discovery and identify DOI/title/year from the PDF itself.',
+    description: 'Extract PSA samples (formulation/process) and numeric property observations from local PDF literature into an independent batch (CSV/Excel/JSON/SQLite), with evidence quote + page per value. Default waits for completion; set wait=false for a long run, then poll psa_status. Args: paths[] (explicit PDF files or folders), dirs[] (folders scanned recursively for PDFs), source (auto|zotero|pdf_dir), doi, tag, limit, outputDir, batchId, backend (auto|api|harness), model, concurrency, docConcurrency (documents processed in parallel, default 2), cache (reuse earlier extraction of the same PDF+model+params, default true), wait, overwrite. Local inputs (paths/dirs) skip Zotero discovery and identify DOI/title/year from the PDF itself.',
     parameters: {
       type: 'object',
       properties: {
@@ -77,6 +78,8 @@ function buildExtractTool(ctx, getCfg) {
         backend: { type: 'string', enum: ['auto', 'api', 'harness'], description: 'Override llmBackend for this run.' },
         model: { type: 'string', description: 'Override model name for this run (API mode).' },
         concurrency: { type: 'integer', description: 'Parallel model requests 1-8.' },
+        docConcurrency: { type: 'integer', description: 'Documents extracted in parallel 1-8 (default from plugin config, 2). Total in-flight requests is roughly docConcurrency × concurrency.' },
+        cache: { type: 'boolean', description: 'Reuse a cached extraction of the same PDF, model and parsing parameters instead of calling the model again (default true). Pass false to force a fresh extraction.' },
         wait: { type: 'boolean', description: 'true/false. false returns immediately and runs in background.' },
         figures: { type: 'boolean', description: 'Read data points from charts/figures via page rendering + a vision model (default: plugin config extractFigures). Set false to skip figure extraction.' },
         overwrite: { type: 'boolean', description: 'Allow reusing an existing batchId with result.json.' },
@@ -92,6 +95,7 @@ function buildExtractTool(ctx, getCfg) {
         if (args.backend) cfg.llmBackend = String(args.backend);
         if (args.model) cfg.model = String(args.model);
         if (args.concurrency !== undefined) cfg.concurrency = Math.max(1, Math.min(8, Number(args.concurrency) || 3));
+        if (args.docConcurrency !== undefined) cfg.docConcurrency = Math.max(1, Math.min(8, Number(args.docConcurrency) || 2));
         if (args.limit !== undefined && args.limit !== null && args.limit !== '') cfg.maxDocs = Math.max(0, Number(args.limit) || 0);
         const outputDir = path.resolve(args.outputDir ? String(args.outputDir) : cfg.outputDir);
         const bid = args.batchId && /^[A-Za-z0-9._-]+$/.test(String(args.batchId)) ? String(args.batchId) : batchId();
@@ -109,6 +113,8 @@ function buildExtractTool(ctx, getCfg) {
           doi: args.doi || '',
           tag: args.tag || '',
           limit: cfg.maxDocs || 0,
+          docConcurrency: cfg.docConcurrency,
+          cache: args.cache !== false && cfg.cache !== false,
           outputDir,
           _llm: llm,
         };
@@ -139,7 +145,7 @@ function buildExtractTool(ctx, getCfg) {
         const res = await promise;
         return {
           batchId: bid, batchDir, status: 'done',
-          counts: res.counts, llm: res.llm, errors: res.errors || [],
+          counts: res.counts, llm: res.llm, errors: res.errors || [], cache: res.cache || null,
           files: batchFilesSummary(batchDir),
           summary: { docs: (res.docs || []).length, samples: res.samples?.length ?? 0, observations: res.observations?.length ?? 0 },
         };
@@ -248,7 +254,7 @@ function buildLibraryTool(getCfg) {
       try {
         const cfg = { ...getCfg() };
         for (const k of ['zoteroDataDir', 'pdfDir', 'groundTruthDir']) if (args[k]) cfg[k] = String(args[k]);
-        const lib = listLibrary(cfg);
+        const lib = await listLibrary(cfg);
         let gold = null;
         try {
           const g = loadGold(cfg.groundTruthDir);
@@ -258,7 +264,7 @@ function buildLibraryTool(getCfg) {
           gold = { dir: cfg.groundTruthDir, error: String(err?.message || err) };
         }
         let docs = [];
-        try { docs = discoverDocs(cfg, { limit: 20 }).map((d) => ({ title: d.title, doi: d.doi, file: d.file, source: d.source })); } catch { /* ignore */ }
+        try { docs = (await discoverDocs(cfg, { limit: 20 })).map((d) => ({ title: d.title, doi: d.doi, file: d.file, source: d.source })); } catch { /* ignore */ }
         const total = (lib.zotero?.pdfCount || 0) + (lib.pdfDir?.count || 0);
         return {
           library: lib,

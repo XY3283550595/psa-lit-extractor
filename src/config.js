@@ -77,13 +77,19 @@ export const Config = z.object({
     .description('回测用金标准目录（含 PSA_全量整合_样品配方主表.csv 与 PSA_全量整合_性能观测主表.csv）。默认空，做回测前需指定。')
     .volatile(),
   chunkChars: z.natural().min(1500).max(30000).default(7000)
-    .description('性能观测抽取时每段正文的字符数上限（按页切分）。越小越稳但调用次数越多；默认 7000。')
+    .description('性能观测抽取时每段正文的字符数上限（按页切分）。越小越稳但调用次数越多；默认 7000（实测调到 10000 会让表格密集的文献触发 max-tokens 截断重试，反而更慢）。')
     .volatile(),
   sampleChunkChars: z.natural().min(10000).max(120000).default(60000)
     .description('样品配方抽取时单次送入模型的最大字符数；超过则分块抽取。默认 60000。')
     .volatile(),
   concurrency: z.natural().min(1).max(8).default(3)
     .description('同时向模型发送的请求数（1-8）。默认 3；遇到限流可降到 1-2。')
+    .volatile(),
+  docConcurrency: z.natural().min(1).max(8).default(2)
+    .description('同时抽取的文献篇数（1-8）。默认 2；单篇内部仍按 concurrency 并发请求，总请求数约为两者乘积，遇到限流请调小。')
+    .volatile(),
+  cache: z.boolean().default(true)
+    .description('抽取结果缓存。同一 PDF、同一模型与同一组解析参数再次抽取时直接复用上次结果，不再调用模型；默认开启。缓存放在输出目录的 .psa_cache 下，不改变抽取质量。')
     .volatile(),
   maxTextChars: z.natural().min(20000).max(400000).default(160000)
     .description('单篇 PDF 最多抽取的字符数（从第 1 页起截断）；默认 160000，通常足够覆盖正文与附表。')
@@ -106,6 +112,12 @@ export const Config = z.object({
   extractFigures: z.boolean().default(true)
     .description('是否读取数据图（曲线图/柱状图/散点图）中的数值并写入观测（data_level=figure，is_estimated=true，证据=图注原文）。需要模型支持图片输入（harness 跟随当前多模态模型即可）；false 则跳过读图。')
     .volatile(),
+  figureBatch: z.boolean().default(true)
+    .description('同一页上的多张数据图合并为一次读图请求（减少调用次数、提速）；默认开启。关闭后每张图单独请求（旧行为）。')
+    .volatile(),
+  skipBackMatter: z.boolean().default(true)
+    .description('分块前跳过参考文献、致谢等文末内容（不送进抽取模型，减少无效调用；只对分块生效，证据核验仍使用全文）；默认开启。')
+    .volatile(),
   figureMaxPages: z.natural().min(0).max(60).default(10)
     .description('每篇文献最多读取多少个含图注页面（从前往后取）。0 = 不读图。默认 10。')
     .volatile(),
@@ -121,9 +133,9 @@ export const DEFAULTS = {
   apiKey: '', apiBase: 'https://api.deepseek.com', model: 'deepseek-chat', llmBackend: 'auto',
   harnessProvider: '', harnessModel: '', zoteroDataDir: DEFAULT_ZOTERO_DIR, pdfDir: DEFAULT_PDF_DIR,
   outputDir: DEFAULT_OUTPUT_DIR, groundTruthDir: DEFAULT_GROUND_TRUTH_DIR,
-  chunkChars: 7000, sampleChunkChars: 60000, concurrency: 3, maxTextChars: 160000, maxDocs: 0,
+  chunkChars: 7000, sampleChunkChars: 60000, concurrency: 3, docConcurrency: 2, cache: true, maxTextChars: 160000, maxDocs: 0,
   temperature: 0.1, maxOutputTokens: 8000, timeoutMs: 180000, retries: 2,
-  extractFigures: true, figureMaxPages: 10, figureScale: 2.2, figureMaxTokens: 4000,
+  extractFigures: true, figureBatch: true, skipBackMatter: true, figureMaxPages: 10, figureScale: 2.2, figureMaxTokens: 4000,
 };
 
 export function unwrap(value) {
@@ -139,7 +151,7 @@ export function readConfig(section = {}) {
     const raw = unwrap(section?.[key]);
     out[key] = raw === undefined || raw === null ? DEFAULTS[key] : raw;
   }
-  for (const key of ['chunkChars', 'sampleChunkChars', 'concurrency', 'maxTextChars', 'maxDocs', 'maxOutputTokens', 'timeoutMs', 'retries', 'figureMaxPages', 'figureScale', 'figureMaxTokens']) {
+  for (const key of ['chunkChars', 'sampleChunkChars', 'concurrency', 'docConcurrency', 'maxTextChars', 'maxDocs', 'maxOutputTokens', 'timeoutMs', 'retries', 'figureMaxPages', 'figureScale', 'figureMaxTokens']) {
     const n = Number(out[key]);
     out[key] = Number.isFinite(n) ? n : DEFAULTS[key];
   }

@@ -279,7 +279,7 @@ export function normFigureObservations(fig, fp, captionsByLabel, pageText) {
 // included); captions whose chart region cannot be located fall back to the whole page.
 export async function extractFigureObservations({ doc, cfg, llm, log, sampleLabels = [], pageTextByPage = null }) {
   const started = Date.now();
-  const report = { pages: 0, captions: 0, crops: 0, observations: 0, error: '' };
+  const report = { pages: 0, captions: 0, crops: 0, calls: 0, observations: 0, error: '' };
   if (cfg.extractFigures === false || Number(cfg.figureMaxPages) === 0) return { observations: [], report };
   const figPages = findFigurePages(doc.pages);
   if (!figPages.length) {
@@ -321,49 +321,70 @@ export async function extractFigureObservations({ doc, cfg, llm, log, sampleLabe
     }
   }
 
-  // 2) one job per cropped caption; missing captions of a page share one whole-page job
+  // 2) figure jobs per page. By default all cropped charts of one page are sent in ONE request
+  // (figureBatch), cutting model calls on multi-figure pages; figureBatch=false keeps one request
+  // per chart. Captions without a usable crop share one whole-page job.
   const jobs = [];
+  const baseTokens = Math.max(1500, Number(cfg.figureMaxTokens) || 4000);
+  const batchPages = cfg.figureBatch !== false;
   for (const fp of limited) {
     const cmap = cropsByPage.get(fp.page) || new Map();
     const allCaps = new Map(fp.captions.map((c) => [c.label, c]));
+    const cropped = [];
     for (const cap of fp.captions) {
       const crop = cmap.get(cap.label);
       if (!crop) continue;
       report.crops++;
-      jobs.push({
-        page: fp.page, cap, allowed: [cap.label], capsByLabel: allCaps,
+      cropped.push({
+        cap,
         image: { data: crop.png, mediaType: 'image/png', name: `${doc.key}-p${fp.page}-${cap.label.replace(/[^A-Za-z0-9]+/g, '')}.png` },
         kind: crop.source || 'crop',
       });
+    }
+    if (cropped.length) {
+      if (batchPages) {
+        jobs.push({ page: fp.page, items: cropped, allowed: cropped.map((it) => it.cap.label), capsByLabel: allCaps, kind: 'batch' });
+      } else {
+        for (const it of cropped) {
+          jobs.push({ page: fp.page, items: [it], allowed: [it.cap.label], capsByLabel: allCaps, kind: it.kind });
+        }
+      }
     }
     const missing = fp.captions.filter((c) => !cmap.get(c.label));
     if (missing.length) {
       const img = pageImgs.get(fp.page);
       if (!img) continue;
       jobs.push({
-        page: fp.page, cap: null, allowed: missing.map((c) => c.label), capsByLabel: allCaps,
-        image: { data: img.png, mediaType: 'image/png', name: `${doc.key}-p${fp.page}.png` },
-        kind: 'page', captionsForPrompt: missing,
+        page: fp.page,
+        items: [{ cap: null, image: { data: img.png, mediaType: 'image/png', name: `${doc.key}-p${fp.page}.png` }, kind: 'page' }],
+        allowed: missing.map((c) => c.label), capsByLabel: allCaps, kind: 'page', captionsForPrompt: missing,
       });
     }
   }
+  report.calls = jobs.length;
 
   const results = await mapLimit(jobs, Math.max(1, Number(cfg.concurrency) || 3), async (job, i) => {
-    const capsForPrompt = job.cap ? [job.cap] : (job.captionsForPrompt || []);
+    const capsForPrompt = job.captionsForPrompt || job.items.map((it) => it.cap).filter(Boolean);
     const fpForPrompt = { page: job.page, captions: capsForPrompt };
-    const label = `[${doc.key}] 读图 ${i + 1}/${jobs.length} p.${job.page}${job.cap ? ` ${job.cap.label}` : ''} (${job.kind})`;
+    const tagNames = job.items.map((it) => (it.cap ? it.cap.label : '整页')).join('+');
+    const label = `[${doc.key}] 读图 ${i + 1}/${jobs.length} p.${job.page} ${tagNames} (${job.kind})`;
     try {
+      const n = job.items.length;
       let user = figureUser(doc, fpForPrompt, textByPage.get(job.page) || '', sampleLabels);
-      if (job.cap) {
-        user += `\n\n【注意】本次只提供该页中 ${job.cap.label} 的局部放大裁剪图（仅包含这一张图，坐标轴与图例已完整保留）。请只读这一张图，只输出对应 figure=${job.cap.label} 的条目；本页其他图不在图中，不要输出。`;
+      if (job.kind === 'batch' && n > 1) {
+        const list = job.items.map((it, k) => `第 ${k + 1} 张 = ${it.cap.label}`).join('；');
+        user += `\n\n【注意】本次按顺序提供该页中 ${n} 张数据图的局部放大裁剪图（每张图只含一张子图，坐标轴与图例已完整保留）：${list}。请逐张读取：第 k 张图里的点只归属于它对应的 figure；每张图里的所有 series 都要输出。不要输出本页未列出的图。`;
+      } else if (job.kind !== 'page' && n === 1) {
+        user += `\n\n【注意】本次只提供该页中 ${job.items[0].cap.label} 的局部放大裁剪图（仅包含这一张图，坐标轴与图例已完整保留）。请只读这一张图，只输出对应 figure=${job.items[0].cap.label} 的条目；本页其他图不在图中，不要输出。`;
       }
+      const maxTokens = n <= 1 ? baseTokens : Math.min(16000, baseTokens + 1200 * (n - 1));
       const res = await llm.complete({
         system: FIGURE_SYSTEM,
         user,
         json: true,
-        maxTokens: Math.max(1500, Number(cfg.figureMaxTokens) || 4000),
+        maxTokens,
         label,
-        images: [job.image],
+        images: job.items.map((it) => it.image),
       });
       let text = res.text || '';
       let parsed = parseJsonLoose(text);
@@ -381,12 +402,14 @@ export async function extractFigureObservations({ doc, cfg, llm, log, sampleLabe
       const obs = [];
       for (const fig of figs) {
         if (!fig || typeof fig !== 'object') continue;
-        if (!fig.figure && !fig.label && job.cap) fig.figure = job.cap.label;
-        const fl = normFigureLabel(fig.figure ?? fig.label, job.cap?.label || capsForPrompt[0]?.label || 'Figure');
+        const defaultLabel = job.items[0].cap ? job.items[0].cap.label : (capsForPrompt[0]?.label || 'Figure');
+        if (!fig.figure && !fig.label && job.items.length === 1 && job.items[0].cap) fig.figure = job.items[0].cap.label;
+        const fl = normFigureLabel(fig.figure ?? fig.label, defaultLabel);
         if (!want.has(fl)) { log(`${label}: 忽略非本图条目 ${fl}`, 'warn'); continue; }
-        const fpSingle = { page: job.page, captions: [job.capsByLabel.get(fl) || job.cap || capsForPrompt[0]] };
-        if (job.cap && job.image && job.image.data) {
-          const dig = await refineFigureData(fig, job.image.data).catch(() => ({ applied: false }));
+        const item = job.items.find((it) => it.cap && it.cap.label === fl) || job.items[0];
+        const fpSingle = { page: job.page, captions: [job.capsByLabel.get(fl) || item.cap || capsForPrompt[0]] };
+        if (item.cap && item.image && item.image.data) {
+          const dig = await refineFigureData(fig, item.image.data).catch(() => ({ applied: false }));
           if (dig.applied) {
             fig.notes = [asStr(fig.notes, 200), `已用像素坐标校准 ${dig.changed}/${dig.total} 个数据点（网格线标定 + 彩色标记识别）`].filter(Boolean).join('; ');
             log(`${label}: ${fl} 像素数字化校准 ${dig.changed}/${dig.total} 点`);
@@ -410,6 +433,6 @@ export async function extractFigureObservations({ doc, cfg, llm, log, sampleLabe
     for (const o of r) out.push(o);
   }
   report.observations = out.length;
-  log(`[${doc.key}] 读图完成：${report.pages} 页 / ${report.captions} 图注 / ${report.crops} 局部裁剪图 → ${out.length} 个图估点，耗时 ${((Date.now() - started) / 1000).toFixed(1)}s`);
+  log(`[${doc.key}] 读图完成：${report.pages} 页 / ${report.captions} 图注 / ${report.crops} 局部裁剪图 / ${report.calls} 次模型调用 → ${out.length} 个图估点，耗时 ${((Date.now() - started) / 1000).toFixed(1)}s`);
   return { observations: out, report };
 }
