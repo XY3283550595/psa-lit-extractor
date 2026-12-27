@@ -6,8 +6,240 @@ DeepSeek Harness（DSH）插件：从压敏胶（PSA）文献 PDF 中抽取**样
 - 直接读取**本地已下载的 PDF**：单个文件、多个文件，或整个文件夹（递归扫描）。
 - 也可从本机 **Zotero 库**（`zotero.sqlite` + `storage/` 附件）发现文献。
 - 单元格级溯源：`page`、`evidence`（原文证据句）、`unit_original`、`conversion_formula`、`evidence_verified` 等。
-- 指标归一化：名称映射到 60 项压敏胶指标本体，单位换算为规范单位并记录换算公式。
+- 指标归一化：新抽取聚焦 **7 项核心性能指标**（见下节），统一换算为规范单位并记录换算公式；旧批次/金标准的历史指标词表保留用于兼容与回测。
+- 测试条件结构化并统一为**每观测一行的宽表**（v0.7.0）：初粘、剥离、静态剪切四类测试的温度、湿度、速度、停留时间、宽度/面积、剥离角度、静态载荷等写入 `test_conditions.csv`（含原文证据与核验）；探针初粘的材质、形状、直径/面积、接触力/压力、接触时间、分离速度、温度仍单独输出 `probe_conditions.csv` 作为探针专用视图（v0.5.0）。
+- 配方抽取新增**结构化组分**（名称、角色、用量值/原文表达式、单位、基准、备注），输出 `components.csv` 与 Excel「配方组分」工作表；样品与性能观测采用简单短号并显式记录标签对齐方式（v0.6.0）。
+- 产出标注**抽取所用插件版本号**（v0.6.1）：批次结果记录本次运行的版本，每篇文献记录其最初抽取时的版本（命中缓存时保留原版本）；旧批次重新导出时不伪造版本。
+- **跨批次机器学习数据集构建器**（v0.7.0）：聚合多批次结果，按文献去重（同文献保留最新成功抽取，旧观测不泄漏到数据集），生成稳定内容哈希 ID（doc/sample/obs/component/group）并按共享配方连通组做 train/val/test 防泄漏切分，输出可直接建模的 `dataset.csv`、`train/val/test.csv`、`samples.csv`、`components.csv`、`documents.csv`、`splits.csv`、`schema.json`、`manifest.json` 与报告。
+- **结构化工艺步骤与配方上下文**（v0.7.1）：把原先只在样品自由文本中的工艺与配方状态进一步抽成长表——`process_steps`（每步的类型、操作、温度/时间/升温速率/压力/湿度/UV/涂布速度与厚度、气氛，带证据与核验）与 `formulation_context`（固含量、黏度、pH、外观、密度、混配比、中和度、分子量、酸值、羟值、Tg 等，保留原文值与规范数值）。单独输出 `process_steps.csv`、`formulation_context.csv` 及 Excel/SQLite 表；ML 数据集同步带上两张样品级长表（稳定 `step_uid`/`context_uid`、`group_id`、`split`，通过 `sample_uid` 关联，schema 1.1）。
+- **抓取范围前端**（v0.8.0 性能指标，v0.8.1 增加快捷入口，v0.8.2 增加配方条件）：在 DSH 侧栏底部（设置/账号区旁）新增「压敏胶指标」入口，点击弹出紧凑面板；也可从「设置 → 插件 → psa-lit-extractor」详情页的「压敏胶抓取指标」卡片进入。两处共用同一份配置：性能指标按初粘力 / 粘接力 / 内聚力三组勾选（至少保留 1 项），配方条件可独立勾选**配方组分 / 工艺步骤 / 配方性质**（可全部关闭，只抽性能）。保存后实时写入插件配置，下一次 `psa_extract` 立即生效（无需重载），`psa_schema` 与 `psa_status` 也会显示当前启用的性能指标与配方条件。
+- **证据与一致性审计**（v0.9.0）：新抽取、`psa_export` 与新增的 `psa_audit` 工具会生成 `evidence_ledger.csv`（逐条主张：观测、探针条件、统一测试条件、工艺步骤、配方上下文）、`audit_report.json`、`audit_report.md`，并在 `result.json.audit` 与抽取报告中给出 `pass` / `pass_with_warnings` / `review_required`。有页文本时重新定位引文、检查数值是否出现在引文数值中，并核对引用/编号/计数完整性、平头圆柱探针面积与压力、静态剪切搭接面积。它是**确定性的词法/结构审计，不是语义真值或实验有效性判断**；只生成审计产物，不改写抽取值、金标准、历史批次或 ML 数据集。
 - 模型调用：内置 DeepSeek API（OpenAI 兼容），带重试；输出被截断或 JSON 非法时自动把文本块对半拆分重试；无 API Key 时可改用当前对话模型（`llmBackend=auto`）。
+
+## 当前抽取范围（v0.5.0 起，v0.6.0/v0.7.0/v0.7.1/v0.8.0 延续）
+
+新抽取只记录压敏胶三类核心性能；其余性能不作为观测输出。样品配方/工艺/配方性质按 `enabledFormulationAspects` 的范围抽取（v0.8.2 起可单独关闭，缺省全开）。
+
+| 类别 | 属性名 | 含义 | 统一标准单位 | 说明 |
+| --- | --- | --- | --- | --- |
+| 初粘力 | `probe_tack` | 探针初粘峰值应力 | `Pa` | 原文 kPa ×1000 → Pa |
+| 初粘力 | `probe_tack_N` | 探针初粘峰值力 | `N` | 原文以力报告时用；mN、gf 等换算为 N |
+| 初粘力 | `loop_tack` | 环形初粘力 | `N/25mm` | N/25mm、N/mm、N/cm、N/m、gf/25mm 等统一换算；原文只给力（N、gf 等）时优先用正文/Methods/表注给出的环形试样宽度 w，按 F×25/w 换算并记录原文宽度依据；确实未给宽度时才按 25 mm 标准环形试样取 1 N = 1 N/25mm 并在 notes 注明 |
+| 粘接力 | `peel_180` | 180° 剥离强度 | `N/mm` | 原文 N/25mm ×0.04；N/m ÷1000；gf/25mm ×0.000392266 |
+| 粘接力 | `peel_90` | 90° 剥离强度 | `N/mm` | 同上；仅原文明确 180°/90° 时记录，角度不明、T 型剥离不输出 |
+| 内聚力 | `holding_time` | 持黏/静态剪切失效时间（或“未失效”界限值） | `min` | h ×60、s ÷60、d ×1440；温度、载荷、">" 等界限符写入 condition |
+| 内聚力 | `holding_displacement` | 规定时间内的持黏/静态剪切位移 | `mm` | µm ÷1000、cm ×10、m ×1000、in ×25.4；规定时间与载荷写入 condition |
+
+- 环形初粘若原文只给应力单位（kPa、Pa、N/m²）且没有接触面积，程序不会猜测换算，`value_standard` 留空并在 notes 说明。
+- 环形初粘以未归一化的力报告时，每条观测可附 `specimen_width_mm`、`width_evidence_quote`、`width_page`。程序只在宽度证据句逐字回查原文成功、且句中确实写出该宽度时按 w 换算（N/25mm = 原文力换算为 N × 25 ÷ w）；宽度句与数据可跨页。证据缺失、找不到或与数值不符时忽略宽度，退回 25 mm 标准假设并在 notes 记录原因。已按宽度归一的单位（N/25mm、N/mm、N/m、gf/25mm 等）只做单位换算，不再乘以试样宽度。图估 loop_tack（纵轴为 N 等力单位）适用同一规则。
+- 同一数值只保留一条；不同测试条件/基材/角度的数值分别保留。模型若输出旧指标名，`shear_h`、`static_shear_h`、`shear_70C_h` 等失效时间会归并为 `holding_time`，`peel_90_steady_state` 归并为 `peel_90`；其余超出范围的属性直接丢弃。
+- 兼容性：旧批次文件不改写；历史 80+ 项词表保留在 `PROPERTY_MAP` 中供 `psa_export` / `psa_backtest` 使用。由于新抽取范围收窄，用新批次对**完整历史金标准**回测时整体命中率天然下降（金标准里的大量 Tg、模量、SAFT 等指标不在新范围内），应只看核心指标子集。
+
+## 前端：选择抓取的性能指标与配方条件（v0.8.0 性能指标，v0.8.1 侧栏快捷入口，v0.8.2 配方条件）
+
+前端由两份界面共用同一套状态与保存逻辑组成，包为 `@local/psa-lit-extractor`，入口为 `./client`（`client.js`，由 `package.json` 的 `dsh.client` 声明为 web 平台立即加载），**不是**独立网页，也不需要另起前端服务：
+
+- **详情页卡片**：注册在 `plugins.bundle.config` 插槽，完整版展示三组性能指标和一组配方条件、说明与操作按钮，位于「设置 → 插件 → psa-lit-extractor」详情页。
+- **侧栏快捷入口（v0.8.1，v0.8.2 扩展）**：注册在 `sidebar.footer.action` 插槽，固定在侧栏底部（头像/设置区上方）。宽侧栏显示图标 +「压敏胶指标」及当前启用数量（如 `7/7 · 3/3`，分别表示性能指标与配方条件）；折叠时只显示图标。点击在按钮上方弹出紧凑面板「压敏胶抓取设置」，性能指标与配方条件的勾选、组选、恢复或保存都在面板内完成；再次点击入口、点击面板外部或按 `Escape` 可关闭，面板打开时会显示当前保存的启用状态。
+
+卡片把 7 项核心指标按三类展示，每项带中文名、标准单位和英文属性说明：
+
+| 组 | 指标 |
+| --- | --- |
+| 初粘力 | `probe_tack`（探针初粘峰值应力，Pa）、`probe_tack_N`（探针初粘峰值力，N）、`loop_tack`（环形初粘，N/25mm） |
+| 粘接力 | `peel_180`（180° 剥离强度，N/mm）、`peel_90`（90° 剥离强度，N/mm） |
+| 内聚力 | `holding_time`（持粘失效时间，min）、`holding_displacement`（规定时间内的位移，mm） |
+
+同一面板/卡片还包含**配方条件**（`enabledFormulationAspects`，v0.8.2）：
+
+| 组 | 勾选项 | 配置值 | 关闭后的效果 |
+| --- | --- | --- | --- |
+| 配方条件 | 配方组分（组分名称/角色/用量/单位/基准） | `components` | 不提示模型抽组分；新结果与 `components.csv` / Excel「配方组分」/ SQLite `components` 为空 |
+| 配方条件 | 工艺步骤（温度、时间、升温速率、压力、湿度、UV、涂布速度/厚度、气氛） | `process_steps` | 不提示模型抽工艺步骤；`process_steps` / `process_steps.csv` 为空 |
+| 配方条件 | 配方性质（固含量、黏度、pH、外观、密度、Tg、分子量、酸值/羟值等） | `formulation_context` | 不提示模型抽配方状态/性质；`formulation_context` / `formulation_context.csv` 为空 |
+
+配方条件默认全开。与性能指标不同，配方条件允许全部取消（空数组合法，表示只抓性能）。只停用某一项时，同组的其它项照常抽取，例如停用「配方性质」但保留「配方组分」，则 `components` 仍是结构化输出。被停用的内容不会由模型返回后的程序再补建，也不会从自由文本 `formulation` / `process` / `formulation_raw` 回填；但每篇样品的标签、胶黏剂体系（`system`）、测试条件/基材等用于**对齐性能观测**的最小信息仍会保留，性能指标的抽取与关联不受影响。全开时模型提示词与 v0.8.1 逐字一致；缓存键同时包含 PDF、模型、解析参数、`enabledMetrics` 与 `enabledFormulationAspects`，不同范围不会互相复用缓存。
+
+操作与状态：
+
+- 打开卡片会读取当前配置；勾选/取消任意性能指标或配方条件后出现「未保存」标记，可「全选」「清空」「恢复已保存」。性能指标至少保留一项，空选保存会被拦截并提示；配方条件可全部取消。
+- 点击「保存更改」才写入配置；成功后卡片显示已保存项数与「下一次抽取立即生效」，失败时保留当前草稿并显示原因，不把失败伪装成已保存。
+- 保存调用 DSH `configEditor.edit` 合并写入 `enabledMetrics` 与 `enabledFormulationAspects`（保留 `apiKey`、路径等其它配置）；两个字段也显示在插件详情页的普通配置编辑器中，修改效果相同。直接改 `local.defaults.json` 或环境变量不会覆盖已保存的配置值。
+- 生效范围：**仅影响之后新启动的 `psa_extract`**。停用的性能指标不会进入新批次的 `observations`、`lookupObservations`、`test_conditions`（以及探针视图）；停用的配方条件不会进入新批次的 `samples[].components / process_steps / formulation_context`、相关 CSV/Excel/SQLite 表与后续 ML 数据集。已有批次、缓存里的历史结果、`psa_export`、`psa_dataset`、`psa_backtest` 均不改写。命中缓存的旧范围结果不受新设置追溯修改；当前缓存键包含 PDF、模型、解析参数与两个抓取范围，语义等价的顺序会得到同一键。
+- 运行中修改设置：当前批次沿用启动时的配置快照，新设置从下一次 `psa_extract` 开始生效；`psa_extract` 返回、`psa_status` 与 `psa_schema` 会显示当前/当次启用的性能指标与配方条件列表。
+- 运行时兜底：若性能指标配置意外为空或全部无效，程序会回退为全部 7 项，避免静默变成 0 项的空跑；配方条件若为空或全部无效，则按「全部关闭」处理（仅抽性能），不会回退成全部开启。保存接口严格拒绝未知性能指标/未知配方条件与空性能指标；配方条件空数组合法。
+
+HTTP 接口：host 注册同源路由 `GET/POST /psa-lit-extractor/metrics`（仅回环 Host；拒绝跨站 `Origin` 与 `Sec-Fetch-Site: cross-site`，POST 仅接受 `application/json` 且限 64 KB）。`GET` 返回 `{catalog, all, defaults, enabled, formulationAspects:{catalog, all, enabled}, pluginVersion}`；`POST` 可传 `enabledMetrics`、`enabledFormulationAspects` 或两者（只传一个时另一个保持原值），校验/去重并按目录顺序规范化后保存，返回相同结构。该路由供卡片使用，不暴露 `apiKey` 等其它配置。
+
+排障：若卡片或侧栏入口未出现，确认插件已启用并重载一次（DSH 不会热加载本地插件的新增前端入口），然后刷新页面/设置页；若出现「当前 DSH 未提供 configEditor」提示，说明该 DSH 版本不支持由前端安全写入配置，可在插件详情页的普通配置项中手动编辑 `enabledMetrics` 数组。若侧栏没有足够的垂直空间或入口被折叠，可先展开侧栏查看。
+
+## 结构化配方与样品关联（v0.6.0 新增）
+
+- 配方抽取的每个样品新增 `components` 数组，并展开为 `components.csv` / Excel「配方组分」/ SQLite `components` 表的长表（一行一个组分）。列为 `batch_id, sample_id, component_index, name, role, amount_value, amount_text, unit, basis, note`，按 `batch_id + sample_id` 关联样品。
+- `role` 枚举：`monomer`（单体）、`polymer`（预聚物/聚合物/低聚物/多元醇/基体树脂）、`tackifier`（增粘树脂）、`plasticizer`（增塑剂）、`crosslinker`（交联剂/固化剂）、`initiator`（引发剂）、`catalyst`、`surfactant`、`solvent`（含水和稀释剂）、`additive`（填料、增强剂、稳定剂、链转移剂等）、`other`、`unknown`。只记录原文明确列出的组分，不猜商品胶带的未知组成。
+- `amount_value` 仅在原文给出单一明确数值时填写；范围（`2–3`）、比例（`4:1`）、不等式、未报告一律为空并保留 `amount_text`。`basis` 记录计量基准（如 total formulation / total monomer / dry polymer），`unit` 保留原文口径（如 g、wt%、phr）不做归一化、不自动补 100%。同一原料若多次加入或作用不同，可有多行，用 `note` 区分。
+- **短样品编号**：`F001、F002…` 为配方抽取建立的样品；`U001、U002…` 为配方未列出、仅由性能观测标签自动补建的样品。编号仅批次内递增，不带日期/批次，跨批次可能重复，请与 `batch_id` 联合使用。观测编号简化 `O001、O002…`。
+- **标签对齐**：性能抽取提示词要求优先复用配方清单标签；程序按 `exact`（规范化标签相等）→ `alias`（去括号/描述后缀或唯一代码别名）→ `llm_matched`（仅对剩余描述性标签，把配方、工艺、上下文与原标签交给模型判断）→ `auto_created`（仍无法确认则保留原标签并另建 U 样品）。旧的 substring 包含匹配已移除，不再把 `PSA-1` 与 `PSA-10` 混为一谈，也不把 `A1 + 1% XL` 强行当作裸 `A1`。`observations.sample_label_original` 保留原标签、`link_status` 记录对齐方式、`sample_label` 为归一后的样品标签。
+- 样品行新增 `aliases`（由对齐得到的别名字符串）、`component_count`、`components_json`（结构化组分 JSON，便于无需 JOIN 的下游读取）。旧批次在 `psa_export` 时自动补空列/空表/空 `components` 数组，不改写原始数据。
+- 样品行还含 `process_step_count`、`formulation_context_count`（v0.7.1）；结构化条目分别放在批次顶层 `processSteps` / `formulationContext`（长表行，带 `sample_id`）与 `docs/<doc>.json` 的样品嵌套数组 `process_steps` / `formulation_context` 中，详见“结构化工艺步骤与配方上下文”一节。
+
+## 探针初粘测试条件（v0.5.0 新增）
+
+初粘峰值和得到该峰值时的测试条件是两类信息。每条 `probe_tack`（峰值应力，Pa）或 `probe_tack_N`（峰值力，N）观测可附带一条结构化的 `probe_condition`；它只作为解释初粘力差异的**协变量**，不写入 `value_standard`、不参与回测，也不改变初粘主值。`loop_tack`、剥离、内聚指标不携带该对象。
+
+| 规范列 | 字段 | 规范单位 / 取值 | 原文抽取键（值 + 单位） |
+| --- | --- | --- | --- |
+| `probe_material` | 探针/压头材质 | 文本（照原文，不翻译、不推断） | `probe_material` / `material` / `probe_tip_material` |
+| `probe_shape` | 探针几何 | 枚举：`flat_cylindrical` 平头圆柱、`spherical` 球/半球、`annular` 环形、`rectangular_flat` 矩形平面、`other`、`unknown` | `probe_shape` / `shape` / `probe_geometry` / `geometry` |
+| `probe_diameter_mm` | 探针直径（原文只给半径时 ×2） | mm | `probe_diameter_value` + `probe_diameter_unit`（或 `probe_radius_value` + `probe_radius_unit`） |
+| `probe_area_mm2` | 平头圆柱名义面积 A=πd²/4 | mm² | 程序派生，仅平头圆柱且有有效正直径 |
+| `contact_force_N` | 接触/预加载力（不是峰值初粘力） | N | `contact_force_value` + `contact_force_unit`（别名见 `src/probe.js`） |
+| `contact_pressure_kPa` | 接触/预加载压力（不是峰值初粘应力） | kPa | `contact_pressure_value` + `contact_pressure_unit` |
+| `contact_time_s` | 接触/停留时间 | s | `contact_time_value` + `contact_time_unit` |
+| `separation_speed_mm_s` | 探针分离/回撤速度 | mm/s | `separation_speed_value` + `separation_speed_unit` |
+| `test_temperature_C` | 探针测试温度 | °C | `probe_condition` 内温度键，或观测顶层 `test_temperature_C` 回退 |
+| `contact_force_source` / `contact_pressure_source` | 数值来源 | `reported`（原文报告）、`derived_flat_probe`（程序按名义面积派生）或空 | 程序填写 |
+| `probe_condition_quote` / `probe_condition_page` | 条件证据句与页码 | 文本 / 整数页 | `evidence_quote` / `page` 等别名 |
+| `probe_condition_verified` | 条件证据句是否在该文档文本层匹配到 | 布尔值 | 程序核验后填写；未匹配时观测 `quality_flag` 追加 `probe_condition_unverified` |
+
+**单位换算与派生规则**
+
+- 直径：mm、cm、m、µm、nm、in、mil、ft → mm；半径先换算为 mm 再 ×2 得到直径，仅用于探针尺寸。面积：mm²。力：N、mN、kN、gf、kgf、lbf、ozf、dyn → N。压力：Pa、kPa、MPa、GPa、bar、psi、N/m²、N/mm²、kgf/cm²、gf/mm²、atm、mmHg 等 → kPa。时间：ms、s、min、h、d → s。分离速度：mm/s、mm/min、cm/s、m/s、µm/s、in/min、ft/min 等 → mm/s。温度：°C、K、°F → °C。完整映射见 `src/probe.js`。
+- **仅当 `probe_shape=flat_cylindrical` 且直径为正数**时，才计算名义接触面积 `A=πd²/4`。若原文只报告接触力，程序按 `contact_pressure_kPa = contact_force_N / A × 1000` 补算压力；若只报告接触压力，按 `contact_force_N = contact_pressure_kPa × A / 1000` 补算力，来源列标为 `derived_flat_probe`。原文同时给出两者时保留报告值，不用派生值覆盖。
+- 球形、环形、矩形平面、`other` 或未知形状只做单位换算，**不做任何几何派生**。也不会利用未知/不一致的接触面积把 `probe_tack_N` 换算为 `probe_tack`，反之亦然；两者仍是独立属性/回测子类。
+- 直径必须 > 0；接触力、接触压力、接触时间、分离速度为 0 是合法条件（例如零预载），负值或无法识别的单位不会换算，原因写入条件记录的 `notes`，对应字段留空。未报告的条件留空，不套用常见默认值。
+- 每条观测的条件对象是“该次测试”的一组条件；原文明确给温度时优先于观测顶层 `test_temperature_C`，顶层温度只作回退。若图中随横轴变化的量是接触时间/速度/温度且没有逐点明确报告，不把变化量写死为该点条件，而保留在图内 `condition`/`x_label` 中。
+- 只有在条件证据句能于该文档文本中匹配时 `probe_condition_verified` 才为 true；程序先查声称页，再查全文并把页码纠正到实际命中页。该标记只说明“文本匹配”，不代表模型对条件语义的归属一定正确，仍应人工抽查。
+- 去重键包含探针条件：同一样品、同一峰值但探针直径/接触时间等条件不同的观测会分别保留；完全相同的重复项仍只保留一条。条件不同不能直接合并为同一组数据。
+
+**提示词与读图**：正文/表格抽取使用 `probe_condition` 嵌套对象（未报告写 `null`，部分已知则只填已知项）；读图估值允许在图级、系列级写条件并由各点继承，点级显式条件覆盖默认值，程序仍按同一规则归一化与核验。提示词把峰值初粘与接触压力明确区分，避免把仪器载荷误记成性能值。
+
+**输出与兼容**
+
+- `probe_conditions.csv`（或批次 JSON 的 `probeConditions` 数组）与 `observations` 通过 `observation_id` **一对一**关联，并带 `sample_id`、`sample_label`、`doi`、`property`；仅有条件的探针观测才有一行。
+- `PSA_<batch>.xlsx` 新增专用工作表「探针测试条件」；`PSA_<batch>.sqlite` 新增 `probe_conditions` 表及 `sample_id` / `property` 索引，可直接 JOIN `observations`。`extraction_report.md` 给出探针观测数、结构化条件数及条件证据核验数。
+- 旧批次的 `result.json` 不含结构化条件时仍可 `psa_export`：生成只有表头的 `probe_conditions.csv`，并在 Excel 保留空的「探针测试条件」工作表。`psa_schema` 列出上述规范列、单位、形状枚举与协变量规则。
+- `src/probe.js`、`src/formulation.js`、`src/conditions.js`、`src/context.js` 等已纳入缓存源码指纹；当前 `BUILD_MARK` 为 `evidence-audit-v1`（历史批次保留各自的旧构建标记）。修改抽取源码后需在插件管理中禁用/启用一次重载。
+- 局限：条件是模型从原文“明确写出”的内容中抽取，散落在多页、只给仪器型号或只给探头照片而未写参数时可能遗漏；单位/数值换算确定，但条件的语义归属（属于哪条峰值、哪组测试）需结合证据人工核对。
+
+## 统一测试条件（v0.7.0 新增）
+
+性能主值（`value_standard`、`unit_standard`）与测试条件分开存储。新抽取中每条观测在 `result.json` 里都可带一个规范化的 `test_condition` 对象（探针观测则为 `probe_condition`），导出时统一展开为 **`test_conditions.csv` / Excel「测试条件」/ SQLite `test_conditions`，一行一条观测**。条件只是解释性能差异的协变量：**不写入主值、不替换主值、不参与回测，也不自动判断两条观测“条件等价”**。
+
+| `test_type` | 对应性能属性 | 专用条件列（规范单位） |
+| --- | --- | --- |
+| `probe_tack` | `probe_tack`、`probe_tack_N` | 探针列：`probe_material`、`probe_shape`、`probe_diameter_mm`、`probe_area_mm2`、`contact_force_N`、`contact_pressure_kPa`、`contact_time_s`、`separation_speed_mm_s` 及来源/证据列（与 `probe_conditions.csv` 同一词表） |
+| `loop_tack` | `loop_tack` | `loop_tack_specimen_width_mm`（环形试样宽度）、`loop_tack_contact_area_mm2`、`loop_tack_contact_time_s`、`loop_tack_separation_speed_mm_s`（mm/s） |
+| `peel` | `peel_180`、`peel_90` | `peel_angle_deg`（180/90，缺省时可由属性名回退）、`peel_speed_mm_s`（mm/s）、`peel_dwell_time_s`（贴合停留时间，s）、`peel_specimen_width_mm` |
+| `static_shear` | `holding_time`、`holding_displacement` | `static_shear_load_N`（N）、`static_shear_load_source`、`lap_joint_width_mm`、`lap_joint_length_mm`、`lap_joint_area_mm2`、`lap_joint_area_source`、`static_shear_dwell_time_s`、`static_shear_test_duration_s`（s） |
+
+通用列（所有类型）：`batch_id, observation_id, sample_id, sample_label, doi, property, test_type, test_method, test_temperature_C, relative_humidity_pct` 以及审计列 `condition_evidence_quote, condition_evidence_page, condition_evidence_verified, notes`。完整列见 `src/conditions.js` 的 `TEST_CONDITION_COLUMNS` 或 `psa_schema`。
+
+- **单位换算**：温度 → °C（K、°F 可换算）；速度 → mm/s；时间 → s；长度/宽度 → mm；面积 → mm²；湿度 → %；剥离角度 → 度；静态载荷 → N。原文以砝码质量 kg/g/mg 报告静态载荷时按 kgf/gf 换算并标 `static_shear_load_source=reported_mass_as_load`。数值 0 对速度、时间、载荷等合法；负值或未知单位留空并把原因写入 `notes`，**未报告的条件留空，不套默认值**。
+- **有限派生**：① 探针沿用既有规则（仅平头圆柱由直径派生面积，接触力/压力可互相补算，标 `derived_flat_probe`）；② 静态剪切若原文只给搭接宽度和长度，且没有直接给面积，程序派生 `lap_joint_area_mm2 = width × length` 并标 `lap_joint_area_source=derived_width_x_length`。不推算其他缺失条件（如黏度/分子量/环境未报告项），也不从静态载荷反推压力。
+- **证据核验**：`condition_evidence_quote` 必须能在该文献文本层中匹配；先查声称页，再查全文并把 `condition_evidence_page` 修正到命中页，命中则 `condition_evidence_verified=true`。未命中只表示“非逐字证据/无法核验”，不代表条件必错，建模前应抽查。探针条件的 `evidence_quote/page` 同时映射到统一宽表；旧 `probe_condition_verified` 标记也映射到 `condition_evidence_verified`。
+- **正文与读图**：正文/表格提示词为 loop_tack、peel、static_shear 输出 `test_condition` 嵌套对象（`*_value` 与 `*_unit` 成对；未报告为 `null`；探针仍用 `probe_condition`）；读图估值支持图级/系列级默认条件与点级覆盖，输出仍先归一化再核验。
+- **旧批次兼容**：`psa_export` 会从旧 `probeConditions` / `probe_condition` 及 `observations` 中的原始条件重新派生 `testConditions`，**不回写旧批次的 `result.json` 主值**；旧批没有逐观测结构化测试条件时，对应宽表行的条件列留空、`condition_evidence_verified=false`，不会猜测补值。旧 `probe_conditions.csv` 保留为探针专用投影表，内容与旧版本语义一致；统一宽表中探针行也带同样条件。`test_conditions` 不纳入回测匹配条件。
+
+## 结构化工艺步骤与配方上下文（v0.7.1 新增）
+
+v0.7.1 把样品自由文本字段 `process` / `formulation` 中可结构化的信息进一步抽成两张**样品级长表**：`process_steps`（工艺步骤）与 `formulation_context`（配方状态/上下文）。它们分别描述“怎么做的”与“配方本身的状态或特性”，和记录性能测试条件的 `test_conditions` 是三套独立信息；**不修改性能主值、不参与回测、不替代原有自由文本字段**，缺失项留空而不是推断。
+
+### 工艺步骤 `process_steps`
+
+- 每行一个按实际先后顺序排列的步骤，`step_index` 从 1 开始，合并重复步骤后重新连续编号。
+- `step_type` 受控词表：`polymerization`（聚合/共聚/合成）、`mixing`（混合/搅拌）、`neutralization`（中和）、`emulsification`（乳化）、`coating`（涂布/流延）、`drying`（干燥）、`curing`（固化/交联）、`aging`（熟化/养护）、`post_treatment`（纯化/过滤/脱气等后处理）、`other`、`unknown`。模型给出同义中英文时归一到最接近的类型。
+- `operation` 为简短动作描述，`atmosphere` 为原文明确的气氛（N₂、空气、真空等）。
+- 数值列及其规范单位：`temperature_C`（°C）、`time_s`（s）、`heating_rate_C_min`（°C/min）、`pressure_kPa`（kPa）、`relative_humidity_pct`（%）、`uv_dose_mJ_cm2`（mJ/cm²）、`uv_wavelength_nm`（nm）、`coating_speed_m_min`（m/min）、`coating_thickness_um`（µm）。抽取提示词要求模型在输出前换算为这些单位；未报告或不能可靠换算的列留空并可在 `notes` 保留原文表述，不套默认值。
+
+### 配方上下文 `formulation_context`
+
+- 每行一个明确的配方状态/特性，`property` 受控词表：`solids_content`、`viscosity`、`ph`、`appearance`、`density`、`mixing_ratio`、`neutralization_degree`、`molecular_weight`、`acid_value`、`hydroxyl_value`、`glass_transition_temperature_C`、`other`。
+- 每行同时保留原文 `value_text` 与（原文给出单一明确数值且单位可换算时的）规范数值 `value_numeric` + `unit`；`basis` 记录计量/测量基准（如 dry basis、25 °C）。规范单位：固含量 `wt%`、黏度 `mPa·s`、密度 `g/cm3`、中和度 `%`、分子量 `g/mol`、酸值/羟值 `mg KOH/g`、Tg `°C`；pH、外观、混配比无单位。
+- 程序对明确单值做单位换算：黏度 cP/Pa·s/poise → mPa·s；密度 kg/m3、g/L 等 → g/cm3；分子量 Da/kDa/kg/mol → g/mol；Tg 的 K → °C；固含量 `%`/`wt.%`/`g/100g` 等价写法 → wt%；中和度 `%`/percent → %。注意 `acid_value`/`hydroxyl_value` 原文单位若为 `mg/g` 与 `mg KOH/g` 量纲并不直接等同，程序不会硬换算，会保留文本并留空数值/给出 `notes`。
+- 范围、不等式、非单一数值、未知或不可换算单位不强行产生 `value_numeric`（保持空、以 `value_text` 为准并在 `notes` 说明）。`other` 的属性原名写入 `notes`；文本型属性（外观、混配比）只保留文本值。
+
+### 证据、合并与导出
+
+- 正文提示词要求 `process_steps`、`formulation_context` 每条都带 `evidence`（逐字原文）与 `page`；程序映射为 `evidence_quote` / `evidence_page`，并调用统一证据核验：先查声称页、再查全文，命中则把页码修正到命中页并标 `evidence_verified=true`。未命中只表示“非逐字证据/无法核验”，不代表数值必错；没有原文证据的步骤/条目模型不应输出。
+- 合并规则：工艺步骤按 `step_type + 规范化 operation + 全部数值列 + 规范化 atmosphere` 去重；配方上下文按 `property + 规范化 value_text + unit + 规范化 basis` 去重；合并时只补齐缺失的空字段/证据/核验标记，不做平均、不跨条目猜测单位。空对象/空条目被丢弃。
+- `result.json` 新增顶层 `processSteps`、`formulationContext` 数组（每条带 `batch_id`、`sample_id`，分别按样品内顺序编 `step_index` / `context_index`）；`samples` 行新增 `process_step_count`、`formulation_context_count`；`docs/<doc>.json` 的样品对象内保留嵌套的 `process_steps` 与 `formulation_context`；批次 `stats` 含 `processSteps`、`formulationContext` 计数。
+- 批次输出新增 `process_steps.csv`、`formulation_context.csv`；Excel 工作簿扩展到 **9 个工作表**（新增「工艺步骤」「配方上下文」，字段行同步带 `process_steps.csv` / `formulation_context.csv` 以便定位），SQLite 新增 `process_steps`、`formulation_context` 两张表，Markdown 报告增加两节清单。老批次通过 `psa_export` 重导时旧批次没有这两类数据，新表只有表头、计数为 0，不伪造内容、不改写旧 `result.json` 主值。
+
+## 跨批次机器学习数据集（v0.7.0 新增，v0.7.1 扩展至 schema 1.1）
+
+`psa_dataset`（或 CLI）把 `outputDir` 下多个已完成批次聚合成一个可复现的 ML 数据集，默认写到 `<outputDir>/ml_dataset/`，不改写任何批次或金标准。
+
+**纳入与去重**
+
+- 只纳入当前 7 个核心指标且 `value_standard` 为有限数值、`unit_standard` 非空的观测（保持标准单位，不再二次换算）；样品必须按批次内 `sample_id/sample_uid` 成功关联。
+- **同一文献只保留最新成功抽取版本**（先按 `finishedAt`/`createdAt`/文件 mtime，再按 `batchId`），避免同一实验的旧值与新值泄漏到训练/验证/测试；被替换批次列在 `manifest.superseded_documents`。文献身份优先用规范化 DOI，支撑信息（SI）加文件名区分，无 DOI 时用文件内容哈希等回退；`documents.csv` 的 `identity_method` 记录依据。
+- 默认保留 `data_level=figure_read` 的图估观测（`is_estimated=true`，并保留 `quality_flag`/`evidence_verified` 供分层或敏感性分析）；仅排除明确标记为模型预测的观测（`is_estimated=true` 且 `quality_flag` 命中 `model_pred`/`model-pred`/`model_predict` 等）。传 `includeEstimated=true` 可把这些模型预测行也纳入；**没有自动剔除所有低质量或未核验行**，请在建模时按列筛选。
+- 其他排除原因计入 `manifest.excluded`：`missing_value`（含找不到关联样品的观测）、`non_numeric_value`、`missing_unit`、`unknown_property`、`model_predicted`、`duplicate_observation`。完全重复的观测（同一文献/样品/属性/数值/单位/条件等）只保留一条。条件缺失留空，不当作 0。
+
+**稳定 ID（跨批次、跨重跑稳定，不依赖批次名或运行时间）**
+
+| 列 | 前缀 | 由什么决定 |
+| --- | --- | --- |
+| `doc_uid` | `doc_…` | 文献身份（规范化 DOI；SI 加文件标识；回退文件内容哈希），与批次 ID/时间无关 |
+| `group_id` | `grp_…` | 防泄漏分组的成员文献集合（见下）；同一组重跑/改批次 ID 不变；文献合并关系改变时组 ID 随之改变 |
+| `sample_uid` | `smp_…` | `doc_uid` + 规范化样品标签；同一批内标签重复时再用配方/工艺签名消歧 |
+| `obs_uid` | `obs_…` | `doc_uid` + `sample_uid` + 属性 + 数值 + 单位 + 归一化条件键 + 基材 + 测试方法 + 数据层级；同值但温度/基材不同仍保留为不同观测 |
+| `component_uid` | `cmp_…` | `sample_uid` + 组分序号 + 组分内容 |
+| `step_uid` | `pst_…` | `sample_uid` + 步骤序号 + 步骤内容（v0.7.1） |
+| `context_uid` | `fctx_…` | `sample_uid` + 条目序号 + 配方上下文内容（v0.7.1） |
+
+ID 是 20 位十六进制内容哈希（SHA-256 截断）。它保证的是“相同身份与内容 → 相同 ID”，不是对未来的全局注册表；若修正了标签、配方、工艺步骤或规范条件，相应样本/组分/观测/步骤/上下文的 ID 可能变化，应把 ID 与 `plugin_version`、`source_batch_id` 一起存档。
+
+**分组与防泄漏切分**
+
+- 分组先以文献为单位；不同文献若抽取到**同一结构化配方签名**（至少 2 个有名称的组分，且至少一个含用量数值或用量文本；按 `name/role/amount_value/amount_text/unit/basis` 规范化排序后一致），则它们属于同一个配方关联组。分组取这些关联的**连通分量**（A 与 B 同配方、B 与 C 同配方则 A/B/C 同组），同一文献的所有样品与观测也在同组。仅有同样的数值性能不会分组；旧批次没有结构化组分时不参与配方关联（各自成组）。
+- 切分在**整组**上按属性分层（组的主要属性 = 组内观测最多的属性）、按 seed 哈希排序，再按观测数加权贪心分配到 `train/val/test`（默认 `0.8/0.1/0.1`，`seed=42`），不拆组、不拆文献。组数足够时保证三个 split 非空；组数太少无法同时满足时会在 `warnings` 中明确告警，不会为凑比例破坏分组。只做确定性防泄漏切分，不保证各属性/配方完全均衡，也不消除数据本身的偏倚。
+
+**输出（`ml_dataset/`）**
+
+- `dataset.csv`：全部纳入观测的建模宽表。列包含 `obs_uid, doc_uid, sample_uid, group_id, split, property, unit, value, is_estimated`，统一条件特征列（`test_type, test_method, test_temperature_C, relative_humidity_pct, peel_*, loop_tack_*, static_shear_*, lap_joint_*, probe_*, contact_*`），以及 `substrate, quality_flag, evidence_verified, source_observation_id, source_batch_id, plugin_version(抽取该观测的插件版本), sample_label, sample_label_original, link_status, doi, year, title, source_page`。
+- `train.csv`、`val.csv`、`test.csv`：按 `dataset.csv` 的 `split` 导出的相同列子集，三者互斥且并集等于全量。
+- `samples.csv`：纳入数据集的样品表（`sample_uid, doc_uid, group_id, split` + 配方/工艺/组分 JSON、`process_step_count`、`formulation_context_count` 等）；`components.csv`：组分长表（`component_uid, sample_uid, …`）；`documents.csv`：文献清单（`doc_uid, group_id, split, doi, selected_batch_id, plugin_version, other_batch_ids, identity_method, recipe_fp, …`）。
+- `process_steps.csv`（v0.7.1）：结构化工艺步骤长表，每行一步，列含 `step_uid, sample_uid, doc_uid, group_id, split, step_index, step_type, operation`、九个规范数值列、`atmosphere, evidence_quote, evidence_page, evidence_verified, notes, source_batch_id, source_sample_id`。与观测/组分一样带所属文献的 `group_id`、`split`，同组特征不跨切分泄漏。
+- `formulation_context.csv`（v0.7.1）：结构化配方上下文长表，每行一个属性，列含 `context_uid, sample_uid, doc_uid, group_id, split, context_index, property, value_text, value_numeric, unit, basis, evidence_quote, evidence_page, evidence_verified, notes, source_batch_id, source_sample_id`。与观测/样品通过 `sample_uid` 关联，是样品级协变量而非测试条件；空 `value_numeric` 不当作 0。
+- `splits.csv`：每个组的 split 归属及文献/样品/观测计数（`group_id, split, documents, samples, observations, primary_property, doc_uids, sample_uids`）；`schema.json`：列定义、版本（v0.7.1 为 schema `1.1`）、单位（`feature_units.process_steps` / `feature_units.formulation_context`）、关联键（`join_keys`）与切分规则；`manifest.json`：来源批次、统计、排除/告警/被替换文献；`dataset_report.md`：可读报告。
+
+**用法**：`psa_dataset({ outputDir?, outDir?, batchIds?, seed?, trainRatio?, valRatio?, testRatio?, includeEstimated? })`（默认等待完成）；或 CLI：`node src/dataset.js --outputDir <批次根目录> [--outDir <数据集目录>] [--batches id1,id2] [--seed 42] [--trainRatio 0.8 --valRatio 0.1 --testRatio 0.1] [--includeEstimated]`。构建前可先 `psa_status` 确认批次均为 `done`；未完成、失败或 `result.json` 损坏的批次不会被当作有效版本（具体跳过原因见返回的 `warnings`/`superseded`）。
+
+## 证据与一致性审计（v0.9.0 新增）
+
+审计借鉴了层层追问、按来源 ID 回查原始记录并在交付前做结构门控的思路，落地为对 PSA 抽取结果的可重复、确定性复核。它不调用模型，也不改变任何主观测值或其他抽取字段。
+
+**三份产物**
+
+- `evidence_ledger.csv`：每条主张一行，覆盖 `observations`（`OBS:<observation_id>`）、探针条件 `probeConditions`（`PROBE:`）、统一测试条件 `testConditions`（`TEST:`）、工艺步骤 `processSteps`（`STEP:<sample_id>:<step_index>`）和配方上下文 `formulationContext`（`CTX:<sample_id>:<context_index>`）。列为 `claim_id, claim_type, entity_id, sample_id, sample_label, doi, property_or_field, stored_page, audited_page, stored_verified, quote_present, evidence_quote, match_level, match_confidence, numeric_check, numeric_detail, consistency_check, status, severity, issues`。其中 `status` 为 `pass` / `warn` / `fail`；`issues` 为分号分隔的问题代码（可能带页码等参数），无问题为空。
+- `audit_report.json`：完整机器可读报告，含 `schemaVersion`、`batchId`、`generatedAt`、`basis`、随附页文本的文档数、`limitations`、`summary`（`gate`、错误/告警数、各状态与各类型主张统计、数值检查汇总、问题码计数）和 `findings`；重审计时写回 `result.json.audit` 的是不含逐条 ledger 的紧凑摘要。
+- `audit_report.md`：给人读的简明报告，说明审计依据、门控结论、问题清单和局限。
+
+**重新核对页文本时检查什么**
+
+- **引文重新定位**：用 `util.verifyEvidence` 在声称页或全文重新匹配。精确匹配要求规范化后整句命中（`confidence=1`）；模型给出的弱匹配/半句只保留为 `partial_*`，不会被升级为精确匹配。页码缺失、页码错位但全文命中、全文都未命中分别记录；存储的 `evidence_verified` 与重查不一致也单列为问题。
+- **数字字面检查**：对观测 `value_original` / `value_standard`、探针与统一条件数值、工艺数值、配方上下文 `value_numeric` 检查数字是否出现在引文的数值 token 中（规范化千分位、逗号小数点、百分号、科学计数法、`×10ⁿ`、单位前缀等；匹配取目标绝对值，允许 `max(1e-9, 2% × max(|目标|, |命中值|))` 的近似容差，因此 `10` 不会误命中 `100`，但接近报告精度的数可命中）。它只证明引文里有相容的数字，**不证明该数字就是声称的属性、条件或步骤**。换算后的规范值、图纸估读、原文只给范围而模型填了中值等可能找不到，按设计记为告警或跳过，不直接判错；全部命中、部分命中、全部未命中分别记为 `numeric_check=supported_literal` / `partial_literal` / `literal_not_found`，细节写入 `numeric_detail`。
+- **派生量与读图**：`figure_read` 观测的数值字面检查记为 `not_applicable_figure_read`；由程序标记为 `derived_*` 的探针接触力/压力、搭接面积、质量载荷换算等不做字面要求；单位换算/派生量通常不在引文中逐字出现。
+
+**结构与一致性检查**
+
+- 编号与引用完整性：重复样品/观测编号、孤立观测（指向不存在样品）、探针条件/统一条件指向不存在或错误类型观测、组分/工艺步骤/配方上下文指向不存在样品、重复条件行、重复工艺步骤或上下文复合键等。
+- 统一条件表存在时，每条观测必须有且仅有一条 `testConditions` 行，且 `test_type` / `property` 与观测属性一致；探针条件只能挂在 `probe_tack` / `probe_tack_N` 观测上。
+- 样品声明的 `component_count`、`process_step_count`、`formulation_context_count` 必须与对应长表实际行数一致；条件数值的正负/正值域检查。
+- 几何关系：平头圆柱探针 `probe_area_mm2` 应与 `πd²/4` 相符（相对误差 5% 内），已知接触力、面积、压力时应满足 `contact_pressure_kPa ≈ contact_force_N / probe_area_mm2 × 1000`；静态剪切搭接面积应与宽×长一致；形状为非平头圆柱却用平头几何推导力/压力、标记派生却缺输入均为错误。
+
+**门控与依据**
+
+- `gate=pass`：无错误、无告警；`pass_with_warnings`：存在需要抽检的告警（如换算/派生数值未字面出现、弱引文等）；`review_required`：存在台账 `fail` 或批次级错误（如引文全文未命中、编号/引用/计数错误、几何不一致）。
+- `basis=page_text_rechecked`：所有文档都有可用页文本重新核对；`mixed_page_text_and_stored_flags`：部分文档提供页文本；`stored_flags_only`：没有页文本，只检查结构并保留/复查存储标记，台账 `match_level=not_rechecked`，**不宣称重新核对了原文**。旧批次在没有页文本时不会伪造 `evidence_verified=true`，也不会编造新的通过结论。
+- 审计不是正确性认证：文献本身写错、模型把正确的数字安到错误属性/条件上而引文仍包含该数字、单位换算公式选错等，确定性字面/结构检查都未必能发现；仍需人工抽检或实验判断。
+
+**工具与兼容**
+
+- `psa_audit({ batch?, outputDir? })`：对已完成批次做审计。若 `result.json` 中记录的本地 PDF 仍可读，重新提取页文本并刷新三份审计产物；PDF 不可用但批次已有完整审计文件时保留原有页文本审计结果；既无 PDF 也无历史完整审计时降级为 `stored_flags_only`，输出说明中明确提示。
+- `psa_extract` 在新批次导出阶段自动审计；`psa_export` 重新导出时如有页文本则重审，否则按上述规则降级或保留已有完整审计。审计不写回 Zotero、金标准、现有 ML 数据集，也不进入回测匹配或模型特征。
 
 ## 安装
 
@@ -33,6 +265,8 @@ DeepSeek Harness（DSH）插件：从压敏胶（PSA）文献 PDF 中抽取**样
 | `pdfDir` | `~/Downloads` | 自动发现时的 PDF 目录（递归扫描，最多 6 层）。 |
 | `outputDir` | `~/psa_extract_out` | 抽取结果根目录。 |
 | `groundTruthDir` | 空 | 回测用金标准目录（含 `PSA_全量整合_样品配方主表.csv`、`PSA_全量整合_性能观测主表.csv`）。 |
+| `enabledMetrics` | 全部 7 项 | 允许抽取的性能指标子集（字符串数组，保存时按目录顺序规范化）。建议在「压敏胶抓取指标」卡片中勾选；直接编辑配置数组效果相同。 |
+| `enabledFormulationAspects` | `["components","process_steps","formulation_context"]` | 允许抽取的配方条件子集（v0.8.2）：`components` 配方组分、`process_steps` 工艺步骤、`formulation_context` 配方性质；可全部关闭（`[]`，只抽性能）。建议在卡片中勾选；直接编辑数组效果相同。 |
 | `chunkChars` / `sampleChunkChars` | 7000 / 60000 | 观测/样品抽取的文本块字符上限。 |
 | `concurrency` / `docConcurrency` | 3 / 2 | 单篇内并发请求数 / 同时抽取的文献篇数（总在途请求约为两者乘积，遇限流请调小）。 |
 | `cache` | `true` | 抽取结果缓存：同一 PDF、同一模型/后端与同一组解析参数再次抽取时直接复用，不再调用模型；`false` 强制重抽。缓存位于 `<outputDir>/.psa_cache/`。 |
@@ -56,13 +290,15 @@ DeepSeek Harness（DSH）插件：从压敏胶（PSA）文献 PDF 中抽取**样
 | 工具 | 作用 |
 | --- | --- |
 | `psa_library` | 查看可用的 Zotero 库、PDF 目录与金标准库现状 |
-| `psa_extract` | 抽取一批文献到独立批次。`paths` 支持 PDF 文件或文件夹；`dirs` 支持要递归扫描的文件夹；或 `source=auto|zotero|pdf_dir` 自动发现，可按 `doi`/`tag`/`limit` 过滤。可选 `docConcurrency`（文献并发）、`cache`（是否用缓存）、`figures`（是否读图）。`wait=false` 后台运行 |
-| `psa_status` | 查看批次进度/结果；`batch=latest` 看最近批次；只传 `outputDir` 时列出批次 |
+| `psa_extract` | 抽取一批文献到独立批次。`paths` 支持 PDF 文件或文件夹；`dirs` 支持要递归扫描的文件夹；或 `source=auto|zotero|pdf_dir` 自动发现，可按 `doi`/`tag`/`limit` 过滤。可选 `docConcurrency`（文献并发）、`cache`（是否用缓存）、`figures`（是否读图）。只抽取设置页/配置中 `enabledMetrics` 启用的性能指标（缺省全部 7 项），以及 `enabledFormulationAspects` 启用的配方条件（缺省全部 3 项，空数组表示只抽性能）；均使用启动时的配置快照。`wait=false` 后台运行 |
+| `psa_status` | 查看批次进度/结果；`batch=latest` 看最近批次；只传 `outputDir` 时列出批次；同时显示当前配置中启用的性能指标与配方条件（新结果含当次配方条件范围，旧批次显示「未记录」） |
 | `psa_backtest` | 按金标准 DOI + 指标族 + 单位 + 剥离角/基材 + 探针测试类型 + 数值容差（默认 2%/0.01）一对一贪心匹配，输出命中率、未命中清单与报告 |
-| `psa_export` | 从 `result.json` 重新生成 CSV / Excel / JSON / SQLite / 报告 |
-| `psa_schema` | 查看字段说明、60 个指标本体及其规范单位、匹配规则 |
+| `psa_export` | 从 `result.json` 重新生成 CSV / Excel / JSON / SQLite / 报告；重新生成证据台账与审计报告（有页文本时重核，否则保留已有完整审计或显式降级） |
+| `psa_audit` | v0.9.0：对已有批次运行证据与一致性审计，刷新 `evidence_ledger.csv` / `audit_report.json` / `audit_report.md`，返回门控结论 `pass` / `pass_with_warnings` / `review_required`、数值检查统计与说明；只做词法/结构审计，不改抽取值 |
+| `psa_dataset` | 跨批次构建机器学习数据集：`outputDir`（默认插件输出根目录）、`outDir`（默认 `<outputDir>/ml_dataset`）、`batchIds`、`seed=42`、`trainRatio=0.8`/`valRatio=0.1`/`testRatio=0.1`、`includeEstimated=false`；返回计数、`split` 分布、排除统计、告警与来源。也可用 `node src/dataset.js` CLI |
+| `psa_schema` | 查看字段说明、7 个核心指标本体及其统一单位、当前启用性能指标（`enabledMetrics`）与配方条件（`enabledFormulationAspects`：目录/默认/当前/存储位置/路由/生效语义）、匹配规则、统一测试条件列/枚举、工艺步骤列/受控类型/单位、配方上下文列/受控属性/单位、证据审计 schema/门控/台账列/边界与 ML 数据集结构 |
 
-典型流程：`psa_library` → `psa_extract`（长任务加 `wait=false`，再 `psa_status` 轮询）→ 需要时 `psa_backtest`。
+典型流程：`psa_library` → `psa_extract`（长任务加 `wait=false`，再 `psa_status` 轮询；新批次自动带证据审计）→ 疑似有问题或导出后需要重审时 `psa_audit` → 需要时 `psa_backtest`；需要建模时在至少一个批次完成后调用 `psa_dataset`。
 
 ### 直接用本地下载好的 PDF（不需要 Zotero）
 
@@ -73,29 +309,53 @@ DeepSeek Harness（DSH）插件：从压敏胶（PSA）文献 PDF 中抽取**样
 
 ## 输出（每个批次一个目录 `psa_extract_out/<batchId>/`）
 
-- `PSA_<batch>_样品配方主表.csv`
-- `PSA_<batch>_性能观测主表.csv`
-- `PSA_<batch>_文献清单.csv`
-- `PSA_<batch>.xlsx`（三个工作表）
-- `PSA_<batch>.json` / `PSA_<batch>.sqlite`（表 `samples` / `observations` / `documents`）
-- `result.json`（完整结果，含错题记录）、`report.md`、`docs/<doc>.json`
+- `samples.csv`（样品配方/工艺；含 `aliases`、`component_count`、`components_json`）
+- `components.csv`（结构化配方组分长表；老批次只有表头）
+- `process_steps.csv`（v0.7.1 结构化工艺步骤长表：一行一步，含受控类型、九个数值列、气氛与证据核验；老批次只有表头）
+- `formulation_context.csv`（v0.7.1 结构化配方上下文长表：一行一个属性，含原文值、规范数值/单位、基准与证据核验；老批次只有表头）
+- `observations.csv`（7 项核心性能观测）
+- `test_conditions.csv`（统一测试条件宽表，一行一条观测；含证据与核验；老批次无结构化条件时对应列留空）
+- `probe_conditions.csv`（探针初粘测试条件协变量/探针专用视图，老批次只有表头）
+- `documents.csv`（文献明细；新增 `plugin_version` 列，记录该文献最初抽取时的插件版本）
+- `PSA_<batch>.xlsx`（九个工作表：样品配方 / 配方组分 / 工艺步骤 / 配方上下文 / 性能观测 / 测试条件 / 探针测试条件 / 文献清单 / 说明）
+- `PSA_<batch>.sqlite`（表 `samples` / `components` / `process_steps` / `formulation_context` / `observations` / `test_conditions` / `probe_conditions` / `documents`）
+- `result.json`（完整结果，含 `components`、`processSteps`、`formulationContext`、`testConditions`、`probeConditions`、`audit` 摘要、统计与错误记录）、`extraction_report.md`（v0.9.0 起概览含审计结论与台账统计）、`progress.json`、`docs/<doc>.json`
+- `evidence_ledger.csv`、`audit_report.json`、`audit_report.md`（v0.9.0：逐条证据台账与一致性/审计报告；有页文本时重新核对，无页文本时明确降级；不新增 Excel 工作表或 SQLite 表，Excel「说明」工作表会记录审计结论、依据、范围与处理建议）
 - 回测后：`backtest_report.json` / `.md`、`backtest_matches.csv`
 
-字段沿用《样品配方主表》《性能观测主表》主键与数值列，并扩展 `evidence`、`page`、`unit_original`、`value_original`、`conversion_formula`、`si_status`、`data_level`、`sample_role` 等溯源列。
+字段沿用《样品配方主表》《性能观测主表》主键与数值列，并扩展 `evidence`、`page`、`unit_original`、`value_original`、`conversion_formula`、`si_status`、`data_level`、`sample_role` 等溯源列。`PSA_<batch>.json` 为早期批次命名，当前机器结果以 `result.json` 为准。
+
+## 版本标注（v0.6.1 新增）
+
+插件版本号唯一来源是 `package.json`（当前 `0.9.0`；`BUILD_MARK=evidence-audit-v1`）。每次抽取完成后：
+
+| 位置 | 字段 | 含义 |
+| --- | --- | --- |
+| `result.json` 顶层 | `pluginVersion`、`buildMark` | 生成该批次时所用的插件版本号与构建标记 |
+| `progress.json`、`psa_extract` 返回值、`psa_status` | `pluginVersion`（状态输出另含 `buildMark`） | 本次运行的插件版本（失败批次也会写入） |
+| `extraction_report.md` 头部、Excel「说明」工作表 | 插件版本、构建标记 | 便于脱离 JSON 直接人工查阅 |
+| `documents.csv`、SQLite `documents` 表、`docs/<doc>.json` | `plugin_version` / `pluginVersion` | 该文献**最初抽取**时的插件版本 |
+| Excel「文献清单」工作表 | `plugin_version` 列 | 同 `documents.csv` |
+
+- **缓存语义**：命中已有缓存时，批次级版本是本次运行版本，文献级 `plugin_version` 保留缓存生成时的版本，不把旧抽取冒充成新版本；`fromCache` 仍标明是否来自缓存。
+- **旧批次兼容**：用 `psa_export` 重导旧批次时，`documents.csv` / SQLite / `docs` 中无版本记录的 `plugin_version` 留空，报告与 Excel「说明」显示“未记录（旧批次）”；不会给旧数据补写当前版本号。历史批次中已有的版本号保持原值。
+- 升级插件版本号后需在插件管理中禁用/启用一次以重新加载模块；版本号不参与缓存键（`extract.js` 的源码指纹参与缓存键，因此本次升级后首次抽取会重建缓存）。
 
 ## 工作方式
 
 1. 发现文献：显式 `paths` / `dirs` 本地输入；否则 Zotero（读 `zotero.sqlite` 的条目、DOI、年份、`storage/<key>/*.pdf` 附件，只读打开数据库）→ 回退扫描 `pdfDir`。
 2. 解析 PDF（pdf.js 文本层；无文字层扫描件标为 `skipped`）。
-3. Pass A 抽样品/配方/工艺（长文按页分块）；Pass B 抽性能观测（按页分块，约 7000 字符）。分块前默认跳过参考文献、致谢等文末内容（`skipBackMatter`）。模型输出被 max-tokens 截断或 JSON 非法时，自动把该块对半拆分重试（最多 6 层；单页大表按行拆并自动带上表头）。被截断的半截 JSON 不会被静默当作完整结果。
-   - 每个观测分块都会附带一段**全文线索**（从全文检索的剥离强度单位、基材、接触角、Tg、持粘与剥离角度句子），解决“表格里没写单位/基材、Methods 里才写 N/25 mm 或 PE sheet”的跨页信息缺失。
-   - 表格未标单位（或只写 N）的剥离强度，若全文出现 `N/25 mm` / `N.25 mm-1` 写法，则按 N/25 mm 推断并换算为 N/m（×40），在 notes 标注推断依据；无法推断时标准值留空。
-   - 不锈钢基材接触角同时保留 `contact_SS_deg`（substrate=不锈钢）与通用 `contact_deg` 两条记录（notes 标注派生）。
+3. Pass A 抽样品/配方/工艺与结构化组分（长文按页分块，跨块合并同一标签的组分）；Pass B 抽性能观测（按页分块，约 7000 字符）。分块前默认跳过参考文献、致谢等文末内容（`skipBackMatter`）。模型输出被 max-tokens 截断或 JSON 非法时，自动把该块对半拆分重试（最多 6 层；单页大表按行拆并自动带上表头）。被截断的半截 JSON 不会被静默当作完整结果。
+   - 每个观测分块都会附带一段**全文线索**（从全文检索的剥离强度单位、基材、持黏失效时间、位移、剥离角度与环形初粘试样宽度句子），解决“表格里没写单位/基材/试样宽度、Methods 里才写 N/25 mm、PE sheet 或 20 mm wide”的跨页信息缺失。
+   - 表格未标单位（或只写 N）的剥离强度，若全文出现 `N/25 mm` / `N.25 mm-1` 写法，则按 N/25 mm 推断并换算为 N/mm（×0.04），在 notes 标注推断依据；无法推断时标准值留空。
+   - 读图估值同样只保留 7 项核心指标（环形初粘/180°、90° 剥离/探针初粘/失效时间/位移），其他指标的数据图整图跳过。
 4. 读图估值（默认启用，可 `figures=false` 关闭）：识别带图注的 Figure，按页面矢量/位图区块裁剪出图区（含坐标轴、刻度、图例与图注），高分辨率渲染后交给视觉模型逐系列、逐点读值；同一页的多张图默认合并为一次请求（`figureBatch`），按顺序标注“第 k 张 = Figure X”。按坐标轴标注处理 `×10⁻ᵏ` 类倍率，刻度数字缺失时不猜值；生成 `is_estimated=1` 的观测。
    - 视觉读数之后做**像素数字化校准**（`src/digitize.js`）：检测灰色水平网格线并依据模型给出的 `y_min/y_max/y_step` 标定数值轴，按色相聚类彩色标记、按 x 位置取点，与模型读数偏差过大的点不覆盖；灰度/矢量折线图或无法可靠识别时保留模型读数。
    - 系列名折叠进样品（`sample_label` 为系列名，filler 等条件写入 `condition`），TGA/热重等曲线不作为性能数据点。
-5. 归一化：指标名映射到 60 项本体、单位换算成规范单位、记录换算公式；证据句回查原文并给出匹配位置与页码；同一样品去重。回测时同量纲单位（如 min ↔ h）会先换算再比较数值。
-6. 写独立批次文件（不改 Zotero、不改现有数据库/金标准）。
+5. 归一化：新抽取只输出 7 项核心指标，旧/超范围属性丢弃并归并常见旧名；单位换算成统一单位（N/25mm、N/mm、min、mm、Pa、N）、记录换算公式；证据句回查原文并给出匹配位置与页码；同一样品去重。回测时同量纲单位（如 min ↔ h）会先换算再比较数值。
+6. 样品关联：对每个观测先做确定性 `exact`/`alias` 匹配，剩余描述性标签成批调用模型对齐（`llm_matched`），仍无法确认保留为 `auto_created`；随后核验证据并去重，生成短编号 `F/U/O`。
+7. 探针条件归一化：仅对 `probe_tack` / `probe_tack_N` 读取 `probe_condition`，换算为规范单位、按平头圆柱名义面积派生接触力/压力、核验条件证据；按 `observation_id` 附到对应观测并生成 `probe_conditions` 子表（详见上文）。
+8. 写独立批次文件（不改 Zotero、不改现有数据库/金标准）。
 
 ## 回测验证（10 篇金标准论文重抽）
 
@@ -157,11 +417,26 @@ DeepSeek Harness（DSH）插件：从压敏胶（PSA）文献 PDF 中抽取**样
 - 表格无单位且全文无任何 `N/25 mm`、`N/m` 等写法时，剥离强度标准值留空待人工核对。
 - 模型属性偶尔超出本体（记为 `other:*`，保留原值不换算）。
 - PDF 文本抽取依赖 DSH profile 中的 `pdfjs-dist`。
+- 探针测试条件依赖原文/图注明确报告；模型抽到的条件证据只验证文本是否命中，不保证条件的语义归属无误，用于建模前请人工核对 `probe_condition_verified` 与 `notes`。
+- 统一测试条件同理：数值/单位换算与证据逐字核验是确定性的，但“哪个条件属于哪条观测”依赖模型语义与证据质量；未报告/无效/未知单位留空，不会自动补默认值，建模时可把缺失作为显式缺失处理。
+- 结构化工艺步骤与配方上下文同样依赖模型的语义抽取：工艺数值列要求模型按提示词先换算到规范单位，`formulation_context` 的程序级换算只覆盖明确单值与已识别单位；范围、不等式、不可换算或未报告项保留文本/留空，不保证所有步骤都被识别或排序完全正确。证据标记只核验原文是否逐字匹配，建模前请抽查 `evidence_verified`、`notes` 与原始证据；这两张表是样品级协变量/过程特征，不是测试条件，也不改变性能主值。
+- ML 切分只基于文献身份与共享结构化配方的连通分量做防泄漏，不保证各属性、基材、实验室或配方分布自动均衡，也不消除数据本身的偏倚与批次效应；旧批次缺少结构化组分或规范化 DOI 时分组能力会下降，应查看 `documents.csv` 的 `identity_method`、`recipe_fp` 与 `manifest.warnings`。
+- 证据审计是确定性的词法/结构检查，不是语义真值或实验有效性判断。数字字面出现只说明引文包含该数，不说明它属于所声称的性能、条件或步骤；单位换算值、派生量和图估读数可能不在引文中逐字出现，只记告警或跳过。旧批次/缺失 PDF 且无完整审计时只能复查存储标记与结构（`stored_flags_only`/`not_rechecked`），不能当作重新核对原文。
 
 ## 开发
 
-- 纯 ESM，来源 `index.js` + `src/*.js`（`config` / `extract` / `llm` / `pdf` / `zotero` / `ontology` / `prompts` / `figures` / `digitize` / `cache` / `backtest` / `export` / `xlsx` / `util`），插件本身无 npm 依赖。
+- 纯 ESM，来源 `index.js` + `src/*.js`（`config` / `extract` / `llm` / `pdf` / `zotero` / `ontology` / `prompts` / `figures` / `digitize` / `cache` / `probe` / `conditions` / `formulation` / `formulation_context` / `formulation_scope` / `audit` / `backtest` / `export` / `dataset` / `xlsx` / `util`），插件本身无 npm 依赖。
 - 语法检查：`node --check index.js` 与 `node --check src/*.js`。
+- 测试入口：`npm test`（依次运行 `test/probe.test.mjs`、`test/formulation.test.mjs`、`test/version.test.mjs`、`test/conditions.test.mjs`、`test/context.test.mjs`、`test/dataset.test.mjs`、`test/formulation_scope.test.mjs`、`test/frontend.test.mjs`、`test/audit.test.mjs`）。
+- 证据审计测试：`node test/audit.test.mjs`（覆盖：引文精确/错页/弱匹配/未命中的区分与存储标记冲突；数字字面检查与 2% 相对容差、不含图估/派生值；台账/门控与 `psa_audit` 降级行为；引用/计数/正数与探针、搭接几何错误；篡改引文进入 `review_required`；导出文件登记与旧批次兼容）。
+- 配方条件范围测试：`node test/formulation_scope.test.mjs`（5 项：三项目录与规范化校验/关闭项清空字段保留标签与观测关联；提示词按范围裁剪且全开时逐字不变；GET/POST 两套范围独立校验与合并保存并保留其它配置；缓存键区分每个范围并规范化等价顺序；E2E 关闭的配方条件不进提示词/结果/导出且不复用另一范围缓存）。
+- 前端与范围测试：`node test/frontend.test.mjs`（覆盖：7 项核心指标与 3 项配方条件的两套范围校验/规范化；提示词按启用范围裁剪且全开时保持原提示词；GET 返回两套目录与当前范围；POST 可分别或同时保存两套范围，经 configEditor 合并并保留其它配置；非法输入不触达编辑器；回环/跨站防护、方法/体积限制、编辑器缺失与保存失败；`client.js` 通过 `window.__ModuleLoader__` 同时注册到 `plugins.bundle.config` 与 `sidebar.footer.action`，侧栏入口带对话框语义、紧凑卡片与关闭回焦逻辑，保存同时提交两套范围且包清单声明 `./client`；宿主通过 `webServer` 注册精确匹配的指标路由并随插件作用域释放）。
+- 统一条件测试：`node test/conditions.test.mjs`（7 项：属性族映射；剥离/环形初粘/静态剪切单位换算与派生；无效值审计；跨页证据核验；1:1 投影旧批次兼容；CSV/XLSX 输出）。
+- 结构化工艺/配方上下文测试：`node test/context.test.mjs`（5 项：工艺步骤类型归一、数值、去重合并与空项丢弃；配方上下文单位换算与不可换算/范围保留文本；跨页证据核验；`assignIds` 生成 `processSteps`/`formulationContext` 行与计数；CSV/XLSX/SQLite/报告导出及旧批次空表兼容）。
+- 机器学习数据集测试：`node test/dataset.test.mjs`（3 项：稳定列/稳定内容哈希 ID/重复构建；跨批次只取最新成功文献且旧值不泄漏、排除统计与图估默认保留/预测排除；按共享配方整组切分且改批次名/时间戳后 ID 与 split 不变；并覆盖 v0.7.1 工艺步骤/配方上下文长表的稳定 `step_uid`/`context_uid`、继承 `group_id`/`split`、CSV 与 schema 1.1）。
+- 配方与关联测试：`node test/formulation.test.mjs`（纯函数：组分 role/单位/用量解析、去重合并、别名候选与唯一匹配、短编号、四类关联状态、导出新列与旧批次兼容；另含假模型端到端：描述性标签对齐到已有样品并写入 alias/link_status，并验证批次/文献版本及缓存命中保留最初抽取版本）。
+- 探针条件测试：`node test/probe.test.mjs`，覆盖单位/形状、平头圆柱派生与报告值优先、负值/缺值审计、温度回退、证据核验、去重、正文与读图归一化、ID 关联及 CSV/SQLite/XLSX/旧批次兼容导出；并用内置的最小 PDF 与假模型完成一次冷抽取、条件关联/核验、CSV 回读及缓存命中重导出的端到端回归。
+- 版本标注测试：`node test/version.test.mjs`，覆盖版本号单一来源、批次版本与文献原始版本分离、CSV/JSON/报告/XLSX/SQLite 落盘，以及旧批次重导时不伪造版本号。
 - 修改后在插件管理中禁用/启用一次以重载。
 - 回测 CLI：`node src/backtest.js <batchDir|latest> <groundTruthDir> [--all] [--rel 0.02]`（可用环境变量 `PSA_GROUND_TRUTH_DIR`、`PSA_OUTPUT_DIR`）。
 

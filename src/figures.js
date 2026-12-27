@@ -5,8 +5,11 @@
 import fs from 'node:fs';
 import { renderPdfPages, renderFigureCrops } from './pdf.js';
 import { refineFigureData } from './digitize.js';
-import { cleanText, parseJsonLoose, salvageJsonText, roundSig, mapLimit } from './util.js';
-import { canonicalProperty, standardizeValue, PROPERTY_MAP, propertyFamily, ONTOLOGY_PROMPT } from './ontology.js';
+import { cleanText, parseJsonLoose, salvageJsonText, roundSig, mapLimit, resolveSpecimenWidth } from './util.js';
+import { activeProperty, standardizeValue, propertyFamily, ONTOLOGY_PROMPT, ontologyPromptFor, inferDimension } from './ontology.js';
+import { isProbeProperty, normalizeProbeCondition } from './probe.js';
+import { normalizeTestCondition } from './conditions.js';
+import { normalizeEnabledMetrics, isAllMetrics, metricEnabled, ALL_METRICS } from './metrics.js';
 
 const CAPTION_RE = /(?:^|\n)[ \t]*(?:Figure|Fig\.?|FIGURE|FIG\.?)[ \t]*([0-9]{1,3}[a-z]?)[ \t]*[:.][ \t]*/g;
 
@@ -49,24 +52,36 @@ const FIGURE_SYSTEM = `你是一名严谨的科研数据数字化助手：从论
 3. 用 y 轴刻度与网格线线性插值，读出每个点的“刻度原值”（如 16.0、2.5），尽量精确到刻度间距的 1/20（如网格间距 1 时估到 0.05）。只读图中实际画出的点；不要外推、补点或为了“凑数”造点。不要把倍率乘进去！标记点重叠/交叉时，顺着该颜色/图例对应的折线读该 x 处的 marker，不要读到别的系列上。
 4. y 轴可能带缩放，如 “Tack × 10^-3 (N/m²)”、“Shear strength × 10^-4 (N/m²)”。此时：points.value 仍填刻度原值（如 16.0）；在 figure 对象里填 "y_scale":"10^-4"（照抄指数，负号保留；没有倍率填 ""），并在 "axis_label" 里照抄 y 轴标题全文（如 "Shear strength × 10^-4 (N/m²)"）。程序会按 ×10^k 的逆运算自己做换算（1/(10^k)）——你千万不要替它算，避免小数点/指数出错。
 4b. 在 figure 对象里填 "y_min"、"y_max"、"y_step"：y 轴刻度数字的最小值、最大值、相邻刻度间距（数值，照抄坐标轴数字；如刻度线是 8、9、…、15 则 y_min=8, y_max=15, y_step=1）。无法确定时填 null。
-5. unit 写 y 轴上的单位（去掉 ×10^k 部分），如 "N/m"、"N/25 mm"、"N/m²"、"N"、"kPa"、"min"、"h"、"°C"；points.value 是刻度原值。轴上写 "N/25mm" 时 unit 写 "N/25 mm"。
-6. property 只能取【可用指标】中的 name。映射约定：
-   - 90° 剥离强度 → peel_90；180° 剥离强度 → peel_180；T 型剥离（T-peel strength）→ peel_T；只写 “peel strength” 但图中标明 90°/180°/T 时按对应角度；确实没有角度才用 peel_N_m / peel_adhesion。
-   - 环形初粘：y 轴单位是 N/m² 或 kPa（应力）→ loop_tack_stress；单位是 N 或 N/m（力/线力）→ loop_tack。
-   - 剪切强度（N/m²、Pa）→ shear_strength；剪切/持粘失效时间 → shear_h / static_shear_h。
-   - 其它选最贴切的 name。
+5. unit 写 y 轴上的单位（去掉 ×10^k 部分），如 "N/m"、"N/25mm"、"N/25 mm"、"N/mm"、"N"、"kPa"、"min"、"h"、"mm"、"µm"；points.value 是刻度原值。轴上写 "N/25mm" 时 unit 可写 "N/25 mm"；程序会按指标统一换算（环形初粘 → N/25mm、180°/90° 剥离 → N/mm、失效时间 → min、位移 → mm）。
+6. property 只能取【可用指标】中的 name，且只读三类核心性能。映射约定：
+   - 粘接力只读 180° 与 90° 剥离：180° 剥离强度 → peel_180；90° 剥离强度 → peel_90。图中未标明剥离角度、T 型剥离（T-peel）、其他角度、剥离力（未按宽度归一）一律不输出。
+   - 初粘力只读探针初粘与环形初粘：环形初粘 loop tack → loop_tack（无论 y 轴单位是 N/25mm、N/mm、N/cm、N/m、N、gf/25mm 等，都算 loop_tack，标准值统一为 N/25mm；unit 照写 y 轴单位）。若环形初粘 y 轴单位是未按宽度归一的力（N、kN、mN、gf、kgf 等），必须使用环形试样的实际宽度 w mm：先看本页文本/图注，再看用户消息中的【全文环形初粘试样宽度线索】。找到明确宽度时，在 figure 对象顶层填 "specimen_width_mm": w（毫米数值，如 1 in→25.4、2.5 cm→25）、"width_evidence_quote": 逐字复制说明该宽度的连续原文（可在本页或线索给出的其他页）、"width_page": 该宽度所在页码；程序会按 原文力换算为 N × 25 ÷ w 计算标准值（例如 20 mm 宽、2.5 N → 3.125 N/25mm）。只有全文确实未给宽度时才按标准 25 mm 假设（1 N = 1 N/25mm），此时三个宽度字段留空/不填。宽度必须确实指环形初粘试样，不能把探针、剥离或其他测试的宽度拿来用；不确定就留空按 25 mm。若 y 轴单位已经是 N/25mm、N/mm、N/cm、N/m、gf/25mm 等线力，直接照写单位，不要填宽度，也不要再乘 25/w。探针初粘：y 轴单位是应力/压强（kPa、Pa、N/m²）→ probe_tack（标准 Pa）；y 轴单位是力（N、mN、gf）→ probe_tack_N（标准 N）。滚球初粘、其他初粘不输出。
+   - 内聚力只读失效时间与规定时间内的位移：剪切/持粘失效时间（y 轴 min、h、s 等）→ holding_time（标准 min）；规定时间后的剪切位移/蠕变位移（y 轴 mm、µm、cm 等）→ holding_displacement（标准 mm，并把规定时间、载荷写入 condition）。剪切强度（Pa、kPa、N/m²）、SAFT、搭接剪切强度、模量、Tg 等一律不输出。
+   - 不属于上述属性的数据图整图跳过，不要用 "other:" 或旧指标名。
 7. series：每条曲线/每根柱/每个图例一个条目，图中【所有】图例/曲线都必须输出，不能只读其中一条。legend 照抄图例文字（如 "60 μm"、"THA 0.0"、"BPO 2 phr"）；无图例的单系列用 ""。points：{"x": 数值, "value": 数值}；x 是横轴该点的数值（如 1、2、3 phr 或 0.1/0.5/1.0/3.0 wt.%），横轴每个刻度/类别都要给每个系列一个点；横轴是类别或无数字意义时按顺序用 0,1,2,... 并在 x_label 说明。
 8. sample_pattern：每个数据点对应样品标签的模板，可用占位符 {x}（该点 x 值）与 {legend}（该系列 legend）。例：BPO 含量系列 + 60/120 μm 膜厚 → "ENR25/EPDM 60/40; BPO {x} phr; {legend}"；THA 改性系列 + 填料量 → "THA {legend} / {x} wt.%"。
    若一个系列的所有点都是同一根样品（x 变化只是测试条件，如测试速率 testing rate、温度、时间），把 sample_pattern 放到 series 级（如 "{legend}"），并把 x 连同名称、单位写进 condition（如 "testing rate {x} cm/min"）；不要把测试条件塞进 sample_pattern。
    若【已有样品标签】里有对应标签，让展开后的字符串与其写法完全一致（含空格与单位）。
-9. peel 类填 peel_angle（"90"、"180"、"T-peel"）；页面/图注明确给出基材时填 substrate（如 "PET/PET"、"glass plate"、"stainless steel"），否则留空。series.condition 写该系列的条件（如 "coating thickness 60 μm"）。
+9. peel_180 / peel_90 填 peel_angle（"180" / "90"）；页面/图注明确给出基材时填 substrate（如 "PET/PET"、"glass plate"、"stainless steel"），否则留空。series.condition 写该系列的条件（如 "coating thickness 60 μm"、"displacement after 24 h"、"1 kg load"）。
+9b. 探针初粘（probe_tack / probe_tack_N）可附带结构化测试条件：仅当本页图/图注/本页文本明确给出时，可在 figure 对象或 series 对象加 "probe_condition":{...}（键与正文抽取相同：probe_material、probe_shape、probe_diameter_value+probe_diameter_unit、contact_force_value+contact_force_unit、contact_pressure_value+contact_pressure_unit、contact_time_value+contact_time_unit、separation_speed_value+separation_speed_unit、evidence_quote、page（本页）、notes）。缺失字段留空或省略，绝不套默认值；不要把峰值应力当 contact_pressure；形状未明确写 unknown。若横轴 x 在变化探针条件（如接触时间、分离速度、温度），不要写死 probe_condition 的对应字段（除非逐点明确），继续用 condition/x_label 说明即可。非探针指标不要填 probe_condition（见 9c）。
+9c. 非探针指标（loop_tack / peel_180 / peel_90 / holding_time / holding_displacement）可附带结构化测试条件：仅当本页图/图注/本页文本明确给出时，在 figure 或 series 对象加 "test_condition":{...}，字段按测试族区分（与正文抽取相同，全部用“原文数值+原文单位”对）：通用 relative_humidity_value+relative_humidity_unit；剥离 peel_speed_value+peel_speed_unit、peel_dwell_time_value+peel_dwell_time_unit、peel_specimen_width_value+peel_specimen_width_unit；环形初粘 loop_tack_specimen_width_value+loop_tack_specimen_width_unit、loop_tack_contact_area_value+loop_tack_contact_area_unit、loop_tack_contact_time_value+loop_tack_contact_time_unit、loop_tack_separation_speed_value+loop_tack_separation_speed_unit；静态剪切 static_shear_load_value+static_shear_load_unit（原始 kg/g 照写，程序按 kgf/gf 换算并标注）、static_shear_lap_width_value+static_shear_lap_width_unit、static_shear_lap_length_value+static_shear_lap_length_unit、static_shear_lap_area_value+static_shear_lap_area_unit、static_shear_dwell_time_value+static_shear_dwell_time_unit、static_shear_test_duration_value+static_shear_test_duration_unit；以及 evidence_quote、page（本页）、notes。缺失字段省略或留空，绝不套默认值；若横轴 x 在变化这些条件（如剥离速度、载荷、时间），不要写死对应字段（除非逐点明确），继续用 condition/x_label 说明。探针指标不要填 test_condition。
 10. 一个图里有多个不同指标的子图/双 y 轴时，按 (figure, panel) 拆成多个条目（panel 为 1、2…）。
 11. 没有数据图时返回 {"figures": []}。
 12. 只输出 JSON，不要 markdown 代码块或解释。结构：
-{"figures":[{"figure":"Figure 3","panel":1,"caption":"...","property":"peel_T","unit":"N/m","y_scale":"","axis_label":"Peel strength (N/m)","y_min":0,"y_max":180,"y_step":20,"peel_angle":"T-peel","substrate":"PET/PET","test_method":"","x_label":"Benzoyl peroxide content","x_unit":"phr","sample_pattern":"ENR25/EPDM 60/40; BPO {x} phr; {legend}","series":[{"legend":"60 μm","condition":"coating thickness 60 μm","sample_pattern":"","points":[{"x":1,"value":106.0}]}]}]}`;
+{"figures":[{"figure":"Figure 3","panel":1,"caption":"...","property":"peel_90","unit":"N/25 mm","y_scale":"","axis_label":"90° peel strength (N/25 mm)","y_min":0,"y_max":20,"y_step":2,"peel_angle":"90","substrate":"stainless steel","test_method":"","x_label":"Benzoyl peroxide content","x_unit":"phr","sample_pattern":"ENR25/EPDM 60/40; BPO {x} phr; {legend}","series":[{"legend":"60 μm","condition":"coating thickness 60 μm","sample_pattern":"","points":[{"x":1,"value":12.4}]}]}]}`;
 
-function figureUser(doc, fp, pageText, sampleLabels) {
+// Restrict the vision prompt to enabled metrics. Full scope keeps FIGURE_SYSTEM unchanged.
+export function figureSystemFor(enabled = null) {
+  const list = normalizeEnabledMetrics(enabled);
+  if (isAllMetrics(list)) return FIGURE_SYSTEM;
+  return `【本次启用的指标范围（最高优先级）】仅允许输出：${list.join('、')}。停用的指标即使在本页图中出现、即使下文映射规则提到它，也一律跳过、不得输出。\n\n${FIGURE_SYSTEM}`;
+}
+
+function figureUser(doc, fp, pageText, sampleLabels, loopWidthClues = [], enabled = null) {
   const caps = fp.captions.map((c) => `- ${c.label}: ${c.quote}`).join('\n');
+  const widthHints = Array.isArray(loopWidthClues) && loopWidthClues.length
+    ? `【全文环形初粘试样宽度线索】（自动从全文检索，仅供 loop_tack 且 y 轴为未归一化力时使用；必须确认线索确实指环形初粘试样，引用原文时 width_evidence_quote 从线索或本页文本逐字复制连续片段）：\n${loopWidthClues.map((x) => `- [p.${x.page}] “${x.snippet}”`).join('\n')}`
+    : '';
   const labels = sampleLabels && sampleLabels.length
     ? sampleLabels.slice(0, 80).map((s) => `- ${s}`).join('\n')
     : '（无）';
@@ -78,9 +93,10 @@ function figureUser(doc, fp, pageText, sampleLabels) {
     '',
     `【已有样品标签】（sample_pattern 展开后尽量与其中之一完全一致；没有对应就不勉强）：`,
     labels,
+    ...(widthHints ? ['', widthHints] : []),
     '',
-    `【可用指标】（property 必须取以下 name 之一）：`,
-    ONTOLOGY_PROMPT,
+    `【可用指标】（property 必须取以下 name 之一；本次只启用这些指标，其余不要输出）：`,
+    ontologyPromptFor(isAllMetrics(enabled) ? ALL_METRICS : normalizeEnabledMetrics(enabled)),
     '',
     `【本页文本】（图注/图例/单位/条件参考；图中数值请直接从图片读取，不要从文本猜）：`,
     cleanText(pageText || '').slice(0, 5000),
@@ -131,16 +147,19 @@ function fillPattern(pattern, legend, x) {
 
 function pointsOf(series, fig) {
   const pts = [];
-  const pushPoint = (x, y) => {
+  const pushPoint = (x, y, extra = {}) => {
     const value = num(y);
     if (value === null) return;
     const xn = num(x);
-    pts.push({ x: xn === null ? asStr(x, 60) : xn, value });
+    pts.push({ x: xn === null ? asStr(x, 60) : xn, value, ...extra });
   };
   if (Array.isArray(series.points)) {
     for (const p of series.points) {
       if (Array.isArray(p)) pushPoint(p[0], p[1]);
-      else if (p && typeof p === 'object') pushPoint(p.x ?? p.x_value ?? p[0], p.value ?? p.y ?? p.y_value ?? p[1]);
+      else if (p && typeof p === 'object') {
+        const extra = p.probe_condition && typeof p.probe_condition === 'object' && !Array.isArray(p.probe_condition) ? { probe_condition: p.probe_condition } : {};
+        pushPoint(p.x ?? p.x_value ?? p[0], p.value ?? p.y ?? p.y_value ?? p[1], extra);
+      }
     }
   } else if (Array.isArray(series.y) || Array.isArray(series.values)) {
     const ys = series.y || series.values;
@@ -153,6 +172,17 @@ function pointsOf(series, fig) {
 function inferTemp(s) {
   const m = String(s || '').match(/(\d+(?:\.\d+)?)\s*(?:°|º)?\s*C\b/);
   return m ? Number(m[1]) : null;
+}
+
+// Figure/series-level probe conditions act as defaults for every plotted point; a point-level
+// object (when the x axis varies a condition) overrides them.
+function mergeRawProbe(...parts) {
+  const out = {};
+  let any = false;
+  for (const part of parts) {
+    if (part && typeof part === 'object' && !Array.isArray(part)) { Object.assign(out, part); any = true; }
+  }
+  return any ? out : null;
 }
 
 
@@ -181,14 +211,17 @@ function scaleFromAxisLabel(label) {
   return Number.isFinite(e) && Math.abs(e) <= 12 ? Math.pow(10, e) : 1;
 }
 
-export function normFigureObservations(fig, fp, captionsByLabel, pageText) {
+export function normFigureObservations(fig, fp, captionsByLabel, pageText, doc = null, enabled = null) {
   const out = [];
   if (!fig || typeof fig !== 'object') return out;
   const label = normFigureLabel(fig.figure ?? fig.label, fp.captions[0]?.label || 'Figure');
   const cap = captionsByLabel.get(label) || null;
   const propRaw = asStr(fig.property ?? fig.property_name, 80);
-  const property = canonicalProperty(propRaw);
-  if (!propRaw || !PROPERTY_MAP.has(property)) return out;
+  // Only active core-performance metrics are emitted: probe/loop tack, 180°/90° peel,
+  // failure time and displacement. Legacy/out-of-scope figure properties are skipped.
+  const property = activeProperty(propRaw);
+  if (!propRaw || !property) return out;
+  if (!metricEnabled(property, enabled)) return out;
   const fam = propertyFamily(property);
   const unit = cleanText(asStr(fig.unit ?? fig.unit_original ?? fig.y_unit, 40)).replace(/\s+/g, ' ');
   const seriesList = Array.isArray(fig.series) ? fig.series : [];
@@ -213,13 +246,39 @@ export function normFigureObservations(fig, fp, captionsByLabel, pageText) {
     if (!series || typeof series !== 'object') continue;
     const legend = asStr(series.legend ?? series.name ?? series.label, 80);
     const pts = pointsOf(series, fig);
+    const rawProbeBase = isProbeProperty(property) ? mergeRawProbe(fig.probe_condition, series.probe_condition) : null;
+    const rawTestBase = !isProbeProperty(property) ? mergeRawProbe(fig.test_condition, series.test_condition) : null;
+    const testBaseNorm = rawTestBase ? normalizeTestCondition(rawTestBase, { property, angle, fallbackTemperatureC: baseTemp, fallbackPage: fp.page }) : null;
     const pattern = asStr(series.sample_pattern, 160) || asStr(fig.sample_pattern, 160);
     const conditionBits = [];
     const cond = asStr(series.condition ?? fig.condition, 200);
     if (cond) conditionBits.push(cond);
+    // Loop tack read from a force-only y axis (N, gf …): convert with the specimen width only
+    // when a verbatim quote in the document states it; otherwise keep the 25 mm standard assumption.
+    let widthInfo = { widthMm: null, note: '' };
+    if (property === 'loop_tack' && inferDimension(unit) === 'force') {
+      const widthSource = {};
+      for (const k of ['specimen_width_mm', 'loop_tack_width_mm', 'loop_tack_specimen_width_mm', 'width_mm', 'width_evidence_quote', 'specimen_width_evidence_quote', 'width_quote', 'width_page', 'specimen_width_page']) {
+        if (series[k] !== undefined && series[k] !== null && series[k] !== '') widthSource[k] = series[k];
+        else if (fig[k] !== undefined && fig[k] !== null && fig[k] !== '') widthSource[k] = fig[k];
+      }
+      if (!widthSource.specimen_width_mm && testBaseNorm && testBaseNorm.loop_tack_specimen_width_mm !== null) {
+        widthSource.specimen_width_mm = testBaseNorm.loop_tack_specimen_width_mm;
+        widthSource.width_evidence_quote = testBaseNorm.condition_evidence_quote || '';
+        widthSource.width_page = testBaseNorm.condition_evidence_page ?? fp.page;
+      }
+      const pages = doc && Array.isArray(doc.pages) && doc.pages.length ? doc.pages : [{ num: fp.page, text: pageText || '' }];
+      widthInfo = resolveSpecimenWidth(widthSource, pages, fp.page);
+    }
+    const widthOpts = widthInfo.widthMm ? { widthMm: widthInfo.widthMm } : {};
     for (const p of pts) {
       const physicalValue = roundSig(p.value / scale, 6);
-      const std = standardizeValue(property, physicalValue, unit, null, null);
+      const std = standardizeValue(property, physicalValue, unit, null, null, widthOpts);
+      const pointTemp = num(fig.test_temperature_C) ?? baseTemp;
+      const rawProbe = isProbeProperty(property) ? mergeRawProbe(rawProbeBase, p.probe_condition) : null;
+      const probeCondition = rawProbe ? normalizeProbeCondition(rawProbe, { fallbackTemperatureC: pointTemp, fallbackPage: fp.page }) : null;
+      const rawTest = !isProbeProperty(property) ? mergeRawProbe(rawTestBase, p.test_condition) : null;
+      const testCondition = rawTest ? normalizeTestCondition(rawTest, { property, angle, fallbackTemperatureC: pointTemp, fallbackPage: fp.page }) : null;
       let sampleLabel = fillPattern(pattern, legend, p.x);
       if (!sampleLabel) sampleLabel = legend || `${label} x=${fmtX(p.x)}`;
       // When the x axis is a formulation variable (filler content, ratio …) and the
@@ -233,11 +292,13 @@ export function normFigureObservations(fig, fp, captionsByLabel, pageText) {
         }
       }
       const xInfo = xLabel ? `${xLabel}=${fmtX(p.x)}${xUnit ? ` ${xUnit}` : ''}` : '';
-      const condStr = [...conditionBits, xInfo].filter(Boolean).join('; ').slice(0, 300);
+      const widthCond = widthInfo.widthMm && !/\b(?:width|wide)\b|宽/i.test(conditionBits.join(' ')) ? `loop tack specimen width ${widthInfo.widthMm} mm` : '';
+      const condStr = [...conditionBits, widthCond, xInfo].filter(Boolean).join('; ').slice(0, 300);
       const notes = [
         `从 ${label}${fig.panel ? ` panel ${fig.panel}` : ''} 读取的图估点（系列 "${legend || '-'}"，x=${fmtX(p.x)}${xUnit ? ` ${xUnit}` : ''}）；误差棒/误差未恢复，读数为近似值，不能视为表格精确值`,
         scale !== 1 ? `y 轴倍率 ${fig.y_scale || '由轴标题识别'}：刻度原值 ${p.value} ÷ ${scale} = ${physicalValue}` : '',
         std.note || '',
+        widthInfo.widthMm ? `环形初粘试样宽度 ${widthInfo.widthMm} mm 有原文逐字依据（p.${widthInfo.page}）：“${widthInfo.quote}”；按 力×25/宽度 换算为 N/25mm` : widthInfo.note || '',
         asStr(fig.notes, 150),
       ].filter(Boolean).join('; ');
       out.push({
@@ -252,7 +313,7 @@ export function normFigureObservations(fig, fp, captionsByLabel, pageText) {
         angle_basis: peel ? (angle ? '图注/属性' : '') : '',
         substrate: asStr(fig.substrate, 120),
         test_method: asStr(fig.test_method, 200),
-        test_temperature_C: num(fig.test_temperature_C) ?? baseTemp,
+        test_temperature_C: pointTemp,
         condition: condStr,
         data_level: 'figure',
         evidence: label,
@@ -260,6 +321,8 @@ export function normFigureObservations(fig, fp, captionsByLabel, pageText) {
         page: fp.page,
         notes,
         is_estimated: true,
+        ...(probeCondition ? { probe_condition: probeCondition } : {}),
+        ...(testCondition ? { test_condition: testCondition } : {}),
         _figure: true,
         _figure_label: label,
         _figure_kind: asStr(fig.chart_type, 30),
@@ -277,9 +340,10 @@ export function normFigureObservations(fig, fp, captionsByLabel, pageText) {
 // Run the figure-reading pass for one document. Returns normalised observations (not yet merged).
 // Each caption is read from its own cropped, high-resolution chart image (axes and legend
 // included); captions whose chart region cannot be located fall back to the whole page.
-export async function extractFigureObservations({ doc, cfg, llm, log, sampleLabels = [], pageTextByPage = null }) {
+export async function extractFigureObservations({ doc, cfg, llm, log, sampleLabels = [], pageTextByPage = null, loopWidthClues = [], enabled = null }) {
   const started = Date.now();
   const report = { pages: 0, captions: 0, crops: 0, calls: 0, observations: 0, error: '' };
+  const enabledList = normalizeEnabledMetrics(enabled ?? cfg.enabledMetrics);
   if (cfg.extractFigures === false || Number(cfg.figureMaxPages) === 0) return { observations: [], report };
   const figPages = findFigurePages(doc.pages);
   if (!figPages.length) {
@@ -370,7 +434,7 @@ export async function extractFigureObservations({ doc, cfg, llm, log, sampleLabe
     const label = `[${doc.key}] 读图 ${i + 1}/${jobs.length} p.${job.page} ${tagNames} (${job.kind})`;
     try {
       const n = job.items.length;
-      let user = figureUser(doc, fpForPrompt, textByPage.get(job.page) || '', sampleLabels);
+      let user = figureUser(doc, fpForPrompt, textByPage.get(job.page) || '', sampleLabels, loopWidthClues, enabledList);
       if (job.kind === 'batch' && n > 1) {
         const list = job.items.map((it, k) => `第 ${k + 1} 张 = ${it.cap.label}`).join('；');
         user += `\n\n【注意】本次按顺序提供该页中 ${n} 张数据图的局部放大裁剪图（每张图只含一张子图，坐标轴与图例已完整保留）：${list}。请逐张读取：第 k 张图里的点只归属于它对应的 figure；每张图里的所有 series 都要输出。不要输出本页未列出的图。`;
@@ -379,7 +443,7 @@ export async function extractFigureObservations({ doc, cfg, llm, log, sampleLabe
       }
       const maxTokens = n <= 1 ? baseTokens : Math.min(16000, baseTokens + 1200 * (n - 1));
       const res = await llm.complete({
-        system: FIGURE_SYSTEM,
+        system: figureSystemFor(enabledList),
         user,
         json: true,
         maxTokens,
@@ -402,6 +466,12 @@ export async function extractFigureObservations({ doc, cfg, llm, log, sampleLabe
       const obs = [];
       for (const fig of figs) {
         if (!fig || typeof fig !== 'object') continue;
+        // Skip disabled properties before optional pixel digitization (the expensive local step).
+        const figProperty = activeProperty(asStr(fig.property ?? fig.property_name, 80));
+        if (figProperty && !metricEnabled(figProperty, enabledList)) {
+          log(`${label}: 跳过已停用指标 ${figProperty}`, 'debug');
+          continue;
+        }
         const defaultLabel = job.items[0].cap ? job.items[0].cap.label : (capsForPrompt[0]?.label || 'Figure');
         if (!fig.figure && !fig.label && job.items.length === 1 && job.items[0].cap) fig.figure = job.items[0].cap.label;
         const fl = normFigureLabel(fig.figure ?? fig.label, defaultLabel);
@@ -417,7 +487,7 @@ export async function extractFigureObservations({ doc, cfg, llm, log, sampleLabe
             log(`${label}: ${fl} 未做像素校准: ${dig.reason}`, 'debug');
           }
         }
-        obs.push(...normFigureObservations(fig, fpSingle, job.capsByLabel, textByPage.get(job.page) || ''));
+        obs.push(...normFigureObservations(fig, fpSingle, job.capsByLabel, textByPage.get(job.page) || '', doc, enabledList));
       }
       log(`${label}: 读到 ${figs.length} 图 → ${obs.length} 点`);
       return obs;

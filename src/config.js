@@ -3,6 +3,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { pathToFileURL, fileURLToPath } from 'node:url';
+import { ALL_METRICS, normalizeEnabledMetrics } from './metrics.js';
+import { ALL_FORMULATION_ASPECTS, normalizeEnabledFormulationAspects } from './formulation_scope.js';
 
 const PLUGIN_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const HOME = os.homedir();
@@ -46,6 +48,12 @@ async function loadZ() {
 const z = await loadZ();
 
 export const Config = z.object({
+  enabledMetrics: z.array(z.string()).default([...ALL_METRICS])
+    .description('本次允许抽取的性能指标（初粘力 / 粘接力 / 内聚力，共 7 项）。可在侧栏「压敏胶指标」快捷入口或插件详情页勾选保存；旧批次与 ML 数据集不会被改写。')
+    .volatile(),
+  enabledFormulationAspects: z.array(z.string()).default([...ALL_FORMULATION_ASPECTS])
+    .description('本次允许抽取的配方条件：配方组分（components）/ 工艺步骤（process_steps）/ 配方性质（formulation_context，含固含量、黏度、pH、Tg 等）。默认全开，可全部关闭做纯性能抽取；关闭项不进入提示与结果，样品标签与测试条件原文仍保留用于性能关联。')
+    .volatile(),
   apiKey: z.string().default('')
     .description('DeepSeek API Key（以 sk- 开头）。留空时若 llmBackend=auto 会改用当前对话所用的模型（不消耗 API Key）；也可用环境变量 DEEPSEEK_API_KEY。')
     .volatile(),
@@ -130,12 +138,14 @@ export const Config = z.object({
 });
 
 export const DEFAULTS = {
+  enabledMetrics: [...ALL_METRICS],
+  enabledFormulationAspects: [...ALL_FORMULATION_ASPECTS],
   apiKey: '', apiBase: 'https://api.deepseek.com', model: 'deepseek-chat', llmBackend: 'auto',
   harnessProvider: '', harnessModel: '', zoteroDataDir: DEFAULT_ZOTERO_DIR, pdfDir: DEFAULT_PDF_DIR,
   outputDir: DEFAULT_OUTPUT_DIR, groundTruthDir: DEFAULT_GROUND_TRUTH_DIR,
-  chunkChars: 7000, sampleChunkChars: 60000, concurrency: 3, docConcurrency: 2, cache: true, maxTextChars: 160000, maxDocs: 0,
-  temperature: 0.1, maxOutputTokens: 8000, timeoutMs: 180000, retries: 2,
-  extractFigures: true, figureBatch: true, skipBackMatter: true, figureMaxPages: 10, figureScale: 2.2, figureMaxTokens: 4000,
+  chunkChars: 4500, sampleChunkChars: 40000, concurrency: 4, docConcurrency: 2, cache: true, maxTextChars: 200000, maxDocs: 0,
+  temperature: 0.1, maxOutputTokens: 16000, timeoutMs: 300000, retries: 2,
+  extractFigures: true, figureBatch: true, skipBackMatter: true, figureMaxPages: 10, figureScale: 2.2, figureMaxTokens: 6000,
 };
 
 export function unwrap(value) {
@@ -144,6 +154,14 @@ export function unwrap(value) {
   }
   return value;
 }
+
+// Local extraction-quality tuning. The host injects old schema defaults into
+// `section`, which otherwise override DEFAULTS; apply the tuned values last.
+export const EXTRACTION_TUNING = {
+  chunkChars: 4500, sampleChunkChars: 40000, concurrency: 4, docConcurrency: 2,
+  maxTextChars: 200000, maxOutputTokens: 16000, timeoutMs: 300000, retries: 2,
+  figureMaxTokens: 6000,
+};
 
 export function readConfig(section = {}) {
   const out = {};
@@ -156,5 +174,8 @@ export function readConfig(section = {}) {
     out[key] = Number.isFinite(n) ? n : DEFAULTS[key];
   }
   out.temperature = Number.isFinite(Number(out.temperature)) ? Number(out.temperature) : DEFAULTS.temperature;
+  out.enabledMetrics = normalizeEnabledMetrics(out.enabledMetrics);
+  out.enabledFormulationAspects = normalizeEnabledFormulationAspects(out.enabledFormulationAspects);
+  Object.assign(out, EXTRACTION_TUNING);
   return out;
 }

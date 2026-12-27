@@ -7,10 +7,11 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
+import { normalizeEnabledFormulationAspects } from './formulation_scope.js';
 
 const SRC_DIR = path.dirname(fileURLToPath(import.meta.url));
-const CACHE_SCHEMA = 1;
-const CODE_FILES = ['extract.js', 'prompts.js', 'ontology.js', 'figures.js', 'digitize.js', 'pdf.js'];
+const CACHE_SCHEMA = 2;
+const CODE_FILES = ['extract.js', 'prompts.js', 'ontology.js', 'figures.js', 'digitize.js', 'pdf.js', 'probe.js', 'formulation.js', 'formulation_scope.js'];
 
 let codeFp = '';
 function codeFingerprint() {
@@ -59,6 +60,12 @@ export function cacheScope(cfg) {
     figureMaxTokens: Number(cfg.figureMaxTokens),
     figureBatch: cfg.figureBatch !== false,
     skipBackMatter: cfg.skipBackMatter !== false,
+    // Metric scope changes both which observations the model is asked for and which survive
+    // normalization; never reuse a cache entry produced under a different enabled set.
+    enabledMetrics: Array.isArray(cfg.enabledMetrics) ? [...cfg.enabledMetrics].sort() : [],
+    // Formulation-condition scope: missing means all three (legacy config); an explicit empty
+    // list means a performance-only run and therefore a distinct cache identity.
+    enabledFormulationAspects: normalizeEnabledFormulationAspects(cfg.enabledFormulationAspects).sort(),
   });
 }
 

@@ -66,6 +66,16 @@ export const DIMENSIONS = {
       'd': 1440, 'day': 1440, 'days': 1440,
     },
   },
+  // Cohesion displacement: canonical mm (separate from the nm-based `length` dimension
+  // used for particle size so displacement values are not converted to nanometres).
+  displacement: {
+    canonical: 'mm',
+    units: {
+      'mm': 1, 'µm': 0.001, 'μm': 0.001, 'um': 0.001, 'micron': 0.001, 'microns': 0.001,
+      'cm': 10, 'm': 1000, 'nm': 1e-6, 'in': 25.4, 'inch': 25.4, 'inches': 25.4, '"': 25.4,
+      'mil': 0.0254,
+    },
+  },
   viscosity: {
     canonical: 'Pa·s',
     units: {
@@ -153,10 +163,16 @@ export function inferDimension(unit) {
 }
 
 // Each property: canonical unit, dimension, human description (Chinese), optional flexible units.
-export const PROPERTIES = [
+export const ALL_PROPERTIES = [
   // ---- peel ----
-  { name: 'peel_90', unit: 'N/m', dim: 'forcePerWidth', desc: '90°剥离强度' },
-  { name: 'peel_180', unit: 'N/m', dim: 'forcePerWidth', desc: '180°剥离强度' },
+  // Active extraction scope (focus: true) — 2026-12-24 reconfiguration:
+  //   初粘力: probe_tack / probe_tack_N, loop_tack (N/25mm)
+  //   粘接力: peel_180 / peel_90 (N/mm)
+  //   内聚力: holding_time (min), holding_displacement (mm)
+  // Legacy definitions below are kept in PROPERTY_MAP for normalizing old batches and
+  // backtesting old gold-standard rows, but are not offered to the extraction model.
+  { name: 'peel_90', unit: 'N/mm', dim: 'forcePerWidth', focus: true, desc: '90°剥离强度（统一 N/mm）' },
+  { name: 'peel_180', unit: 'N/mm', dim: 'forcePerWidth', focus: true, desc: '180°剥离强度（统一 N/mm）' },
   { name: 'peel_N_m', unit: 'N/m', dim: 'forcePerWidth', desc: '剥离强度（剥离角度未明确）' },
   { name: 'peel_90_steady_state', unit: 'N/m', dim: 'forcePerWidth', desc: '90°稳态剥离强度' },
   { name: 'peel_SS_N_m', unit: 'N/m', dim: 'forcePerWidth', desc: '不锈钢(SS)基材剥离强度（角度未明确）' },
@@ -171,11 +187,11 @@ export const PROPERTIES = [
   { name: 'peel_adhesion', unit: 'N/m', dim: 'forcePerWidth', desc: '剥离粘合力（通用，角度未明确）' },
   { name: 'peel_N', unit: 'N', dim: 'force', desc: '剥离力（N；原文以力而非 N/m 宽度归一报告时）' },
   // ---- tack ----
-  { name: 'loop_tack', unit: 'N', dim: 'force', flexible: 'forceOrWidth', desc: '环形初粘力（N 或 N/m）' },
+  { name: 'loop_tack', unit: 'N/25mm', dim: 'forcePerWidth', focus: true, desc: '环形初粘力（统一 N/25mm；原文仅给力时，有原文宽度依据按 F×25/w 换算，未给宽度按 25 mm 宽标准环形试样换算）' },
   { name: 'tack_N', unit: 'N', dim: 'force', desc: '初粘力（力值，N）' },
   { name: 'tack_N_m', unit: 'N/m', dim: 'forcePerWidth', desc: '初粘力（按宽度，N/m）' },
-  { name: 'probe_tack', unit: 'Pa', dim: 'pressure', desc: '探针初粘应力（Pa；原文常以 kPa 报告）' },
-  { name: 'probe_tack_N', unit: 'N', dim: 'force', desc: '探针初粘力（N，原文以力报告时）' },
+  { name: 'probe_tack', unit: 'Pa', dim: 'pressure', focus: true, desc: '探针初粘峰值应力（Pa；原文常以 kPa 报告，kPa ×1000 → Pa）' },
+  { name: 'probe_tack_N', unit: 'N', dim: 'force', focus: true, desc: '探针初粘峰值力（N，原文以力报告时）' },
   { name: 'tack_ball', unit: 'dimensionless', dim: 'dimensionless', desc: '滚球初粘（球号）' },
   { name: 'loop_tack_stress', unit: 'Pa', dim: 'pressure', desc: '环形初粘应力（Pa；原文常以 kPa 或 N/m² 报告）' },
   // ---- shear / holding ----
@@ -184,7 +200,8 @@ export const PROPERTIES = [
   { name: 'shear_70C_h', unit: 'h', dim: 'time', desc: '70°C 持粘时间（h）' },
   { name: 'shear_23C_h', unit: 'h', dim: 'time', desc: '23°C 持粘时间（h）' },
   { name: 'shear_20C_h', unit: 'h', dim: 'time', desc: '20°C 持粘时间（h）' },
-  { name: 'holding_time', unit: 'min', dim: 'timeMin', desc: '持粘时间（min，原文以 min 报告时）' },
+  { name: 'holding_time', unit: 'min', dim: 'timeMin', focus: true, desc: '内聚失效时间/持粘失效时间（统一 min；h ×60、s ÷60、d ×1440；温度、载荷、界限符写入 condition）' },
+  { name: 'holding_displacement', unit: 'mm', dim: 'displacement', focus: true, desc: '内聚力：规定时间内的持粘/静态剪切位移（统一 mm；µm ÷1000、cm ×10；规定时间与载荷写入 condition）' },
   { name: 'saft_C', unit: '°C', dim: 'temperature', desc: '剪切粘接失效温度 SAFT（°C）' },
   { name: 'saft_SS_C', unit: '°C', dim: 'temperature', desc: '不锈钢(SS) SAFT（°C）' },
   { name: 'shear_strength', unit: 'Pa', dim: 'pressure', desc: '剪切强度（Pa 或 N/m²）' },
@@ -245,7 +262,35 @@ export const PROPERTIES = [
   { name: 'contact_angle_diiodomethane', unit: '°', dim: 'angle', desc: '二碘甲烷接触角（°）' },
 ];
 
-export const PROPERTY_MAP = new Map(PROPERTIES.map((p) => [p.name, p]));
+// Active vocabulary: what new extractions are allowed to emit and what psa_schema displays.
+export const PROPERTIES = ALL_PROPERTIES.filter((p) => p.focus);
+export const PROPERTY_MAP = new Map(ALL_PROPERTIES.map((p) => [p.name, p]));
+export const ACTIVE_PROPERTY_NAMES = new Set(PROPERTIES.map((p) => p.name));
+
+// Legacy names the model may still emit for the focused metrics: coerce them to the active
+// property so the value is standardized into the unified unit instead of being dropped.
+export const FOCUS_ALIASES = {
+  peel_90_steady_state: 'peel_90',
+  static_shear_h: 'holding_time',
+  shear_h: 'holding_time',
+  shear_70C_h: 'holding_time',
+  shear_70c_h: 'holding_time',
+  shear_23C_h: 'holding_time',
+  shear_23c_h: 'holding_time',
+  shear_20C_h: 'holding_time',
+  shear_20c_h: 'holding_time',
+  static_shear: 'holding_time',
+};
+
+// Map any raw/legacy property name to an active (focus) property name; '' if out of scope.
+export function activeProperty(propRaw) {
+  let p = canonicalProperty(propRaw);
+  if (!ACTIVE_PROPERTY_NAMES.has(p)) {
+    const f = FOCUS_ALIASES[p] || FOCUS_ALIASES[p.toLowerCase()] || '';
+    if (f) p = f;
+  }
+  return ACTIVE_PROPERTY_NAMES.has(p) ? p : '';
+}
 
 export const PROPERTY_ALIASES = {
   tg: 'tg_C', glass_transition_temperature: 'tg_C', glass_transition: 'tg_C',
@@ -262,7 +307,16 @@ export const PROPERTY_ALIASES = {
   water_contact_angle: 'contact_deg', contact_angle: 'contact_deg', contact_angle_water: 'contact_deg',
   contact_angle_ss: 'contact_SS_deg',
   loop_tack_force: 'loop_tack', tack_loop_n: 'loop_tack', tack_loop_n_m: 'tack_N_m',
+  loop_tack_n_25mm: 'loop_tack', 'loop_tack_n/25mm': 'loop_tack',
   probe_tack_peak_force: 'probe_tack', probe_tack_peak: 'probe_tack',
+  probe_tack_force: 'probe_tack_N', probe_tack_peak_force_n: 'probe_tack_N', probe_tack_peak_load: 'probe_tack_N',
+  peel_180_strength: 'peel_180', peel_90_strength: 'peel_90', peel_strength_180: 'peel_180', peel_strength_90: 'peel_90',
+  peel_adhesion_180: 'peel_180', peel_adhesion_90: 'peel_90',
+  cohesion_failure_time: 'holding_time', holding_failure_time: 'holding_time', shear_failure_time: 'holding_time',
+  static_shear_time: 'holding_time', holding_power_time: 'holding_time', holding_time_min: 'holding_time',
+  holding_displacement_mm: 'holding_displacement', shear_displacement: 'holding_displacement',
+  shear_displacement_mm: 'holding_displacement', static_shear_displacement: 'holding_displacement',
+  displacement_mm: 'holding_displacement', creep_displacement: 'holding_displacement',
   gprime_pa: 'gprime_Gp_Pa', storage_modulus: 'gprime_Gp_Pa', g_pa: 'gprime_Gp_Pa',
   gpp_pa: 'gprime_Gpp_Pa', loss_modulus: 'gprime_Gpp_Pa',
   tan_delta: 'tand', tan_delta_25c: 'tand',
@@ -293,12 +347,46 @@ export function canonicalProperty(prop) {
   return key;
 }
 
+// Parse uncommon width-normalized force units such as "N/19 mm", "N/25.4 mm", "gf/10 mm",
+// "N.25 mm-1" (all meaning force per that width) into N/m, the dimension's base unit.
+// Returns null when the string is not of that numeric-width form.
+export function parseForcePerWidthToNm(value, unitOriginal) {
+  const v = Number(value);
+  if (!Number.isFinite(v)) return null;
+  let s = String(unitOriginal ?? '').trim();
+  if (!s) return null;
+  s = s.replace(/[·•∙]/g, '/').replace(/×|x/gi, '*');
+  s = s.replace(/⁻¹/g, '-1').replace(/¹/g, '1').replace(/\^/g, '');
+  // strip a leading scale like "*10^3" / "×10^3" (rare in original unit strings)
+  let scale = 1;
+  const sm = s.match(/(?:\*|)\s*10\s*\^\s*([+-]?\d+)/i);
+  if (sm) { scale = Math.pow(10, Number(sm[1])); s = s.replace(sm[0], ''); }
+  s = s.replace(/\s+/g, '');
+  // N/25mm, N/25.4 mm, N/15 mm, gf/10mm, g/25 mm, oz/in, lbf/in, lbs/in ...
+  // The numeric denominator is the actual specimen width and MUST participate in the conversion.
+  let m = s.match(/^(mn|cn|kn|n|kgf?|gf|lbf|lbs|ozf|oz|g)(?:\/|\.)?(\d+(?:\.\d+)?)(mm|cm|m|in(?:ch)?\.?|")(?:-1|−1)?$/i);
+  let widthFactor = NaN;
+  if (m) {
+    widthFactor = Number(m[2]);
+  } else {
+    m = s.match(/^(mn|cn|kn|n|kgf?|gf|lbf|lbs|ozf|oz|g)(?:\/|\.)?(mm|cm|m|in(?:ch)?\.?|")(?:-1|−1)?$/i);
+    if (!m) return null;
+    widthFactor = 1;
+  }
+  const forceToN = { n: 1, mn: 0.001, cn: 0.01, kn: 1000, gf: 0.00980665, g: 0.00980665, kgf: 9.80665, kg: 9.80665, lbf: 4.44822, lbs: 4.44822, ozf: 0.2780139, oz: 0.2780139 };
+  const widthToMm = { mm: 1, cm: 10, m: 1000, in: 25.4, 'in.': 25.4, inch: 25.4, 'inch.': 25.4, '"': 25.4 };
+  const fn = forceToN[m[1].toLowerCase()];
+  const wm = widthToMm[(m.length > 3 ? m[3] : m[2]).toLowerCase()];
+  if (!Number.isFinite(fn) || !Number.isFinite(wm) || !Number.isFinite(widthFactor) || widthFactor <= 0) return null;
+  return (v * scale * fn / (widthFactor * wm)) * 1000; // N/mm * 1000 = N/m
+}
+
 // Normalize (value_original, unit_original) to a canonical standard value/unit.
 // Returns { value, unit, converted, note }.
-export function standardizeValue(propName, valueOriginal, unitOriginal, modelStandard, modelStandardUnit) {
+export function standardizeValue(propName, valueOriginal, unitOriginal, modelStandard, modelStandardUnit, opts = {}) {
   const prop = PROPERTY_MAP.get(canonicalProperty(propName));
   const v = Number(valueOriginal);
-  const mStd = Number(modelStandard);
+  const mStd = (modelStandard === null || modelStandard === undefined || modelStandard === '') ? NaN : Number(modelStandard);
   if (!prop || !Number.isFinite(v)) {
     return {
       value: Number.isFinite(mStd) ? mStd : null,
@@ -307,19 +395,58 @@ export function standardizeValue(propName, valueOriginal, unitOriginal, modelSta
       note: '',
     };
   }
-  // loop_tack is flexible: N or N/m
-  if (prop.flexible === 'forceOrWidth') {
-    const u = normalizeUnitString(unitOriginal);
-    if (u && (u === 'n' || u === 'mn' || u === 'gf')) {
-      const conv = convertUnit(v, unitOriginal, 'N', 'force');
-      return { value: conv ? Number(conv.value.toPrecision(6)) : (Number.isFinite(mStd) ? mStd : null), unit: 'N', converted: !!conv, note: '' };
+  // loop_tack is unified to N/25mm. Force-per-width inputs are converted deterministically;
+  // a force-only report is converted with the witnessed specimen width (opts.widthMm, F×25/w)
+  // when available, otherwise treated as the standard 25 mm loop width (1 N = 1 N/25mm).
+  if (prop.name === 'loop_tack') {
+    const rawU = String(unitOriginal ?? '').trim();
+    if (!rawU) {
+      return { value: null, unit: prop.unit, converted: false, note: 'no original unit; value left blank' };
     }
-    if (u) {
-      const conv = convertUnit(v, unitOriginal, 'N/m', 'forcePerWidth');
-      if (conv) return { value: Number(conv.value.toPrecision(6)), unit: 'N/m', converted: true, note: '' };
+    let nm = null;
+    const conv = convertUnit(v, rawU, prop.unit, prop.dim);
+    if (conv) nm = conv.value;
+    else {
+      const parsed = parseForcePerWidthToNm(v, rawU);
+      if (parsed !== null) nm = parsed * 0.025; // N/m -> N/25mm
     }
-    // fall back to model-provided standard
-    return { value: Number.isFinite(mStd) ? mStd : null, unit: modelStandardUnit || prop.unit, converted: false, note: '' };
+    if (nm !== null) {
+      const std = Number(nm.toPrecision(6));
+      let note = '';
+      if (Number.isFinite(mStd) && normalizeUnitString(modelStandardUnit) === normalizeUnitString(prop.unit)) {
+        const diff = Math.abs(std - mStd);
+        const rel = Math.abs(mStd) > 1e-9 ? diff / Math.abs(mStd) : diff;
+        if (rel > 0.02 && diff > 1e-6) note = `unit conversion differs from model standard (model=${mStd} ${modelStandardUnit || ''}); used deterministic conversion`;
+      }
+      return { value: std, unit: prop.unit, converted: true, note };
+    }
+    if (inferDimension(rawU) === 'force') {
+      const f = convertUnit(v, rawU, 'N', 'force');
+      if (f) {
+        const w = Number(opts.widthMm);
+        if (Number.isFinite(w) && w >= 1 && w <= 1000) {
+          const std = Number((f.value * 25 / w).toPrecision(6));
+          return {
+            value: std,
+            unit: prop.unit,
+            converted: true,
+            note: `force reported; converted using stated specimen width ${w} mm: ${Number(f.value.toPrecision(6))} N × 25/${w} = ${std} N/25mm`,
+          };
+        }
+        return {
+          value: Number(f.value.toPrecision(6)),
+          unit: prop.unit,
+          converted: true,
+          note: 'force reported; treated as N/25mm on 25 mm standard loop width',
+        };
+      }
+    }
+    return {
+      value: null,
+      unit: prop.unit,
+      converted: false,
+      note: `could not convert unit "${rawU}" for loop_tack; only force or force-per-width units are accepted (loop tack unified to N/25mm)`,
+    };
   }
   if (prop.dim === 'dimensionless') {
     const u = normalizeUnitString(unitOriginal);
@@ -336,13 +463,17 @@ export function standardizeValue(propName, valueOriginal, unitOriginal, modelSta
   // Handle prefix-style units that normalizeUnitString misses (e.g. "kPa" already handled)
   let conv = null;
   if (unitOriginal) conv = convertUnit(v, unitOriginal, prop.unit, prop.dim);
+  if (!conv && unitOriginal && prop.dim === 'forcePerWidth') {
+    const nm = parseForcePerWidthToNm(v, unitOriginal);
+    if (nm !== null) conv = convertUnit(nm, 'N/m', prop.unit, prop.dim);
+  }
   if (!conv && prop.dim === 'temperature' && unitOriginal && /^k$/i.test(String(unitOriginal).trim())) {
     conv = convertUnit(v, 'K', prop.unit, prop.dim);
   }
   if (conv) {
     let std = Number(conv.value.toPrecision(6));
     let note = '';
-    if (Number.isFinite(mStd)) {
+    if (Number.isFinite(mStd) && normalizeUnitString(modelStandardUnit) === normalizeUnitString(prop.unit)) {
       // compare deterministic conversion with model's own standard value
       const diff = Math.abs(std - mStd);
       const rel = Math.abs(mStd) > 1e-9 ? diff / Math.abs(mStd) : diff;
@@ -368,6 +499,7 @@ export function standardizeValue(propName, valueOriginal, unitOriginal, modelSta
 const FAMILIES = [
   [/^peel/, 'peel'],
   [/^(loop_tack|tack|probe_tack)/, 'tack'],
+  [/^holding_displacement/, 'shear_displacement'],
   [/^(shear(?!_strength)|static_shear|holding_time)/, 'shear_time'],
   [/^(saft|temp_resistance)/, 'thermal_resistance'],
   [/^tg(?!a)/, 'tg'],
@@ -446,7 +578,13 @@ export function matchCompatible(gold, ours) {
 
   const gUnit = normalizeUnitString(gold.unit_standard || gold.unit || '');
   const oUnit = normalizeUnitString(ours.unit_standard || ours.unit || '');
-  let unitsComparable = gUnit === oUnit || (gUnit === '' || oUnit === '') || (gFam === 'tack' && ((gUnit === 'n' && oUnit === 'n') || (gUnit === 'n/m' && oUnit === 'n/m')));
+  // Loop tack is unified to N/25mm in new extractions, while gold/old rows may store the
+  // same test as N/m or as a bare force N (standard 25 mm loop width): treat these as comparable.
+  // Only when BOTH sides are loop tack: a bare-force probe-tack gold row must not become
+  // comparable to a width-normalized loop-tack observation just because both mention force.
+  const loopTackBasis = gFam === 'tack' && gProp === 'loop_tack' && oProp === 'loop_tack';
+  let unitsComparable = gUnit === oUnit || (gUnit === '' || oUnit === '') || (gFam === 'tack' && ((gUnit === 'n' && oUnit === 'n') || (gUnit === 'n/m' && oUnit === 'n/m')))
+    || (loopTackBasis && ((gUnit === 'n' && (oUnit === 'n/25mm' || oUnit === 'n/25 mm')) || ((gUnit === 'n/25mm' || gUnit === 'n/25 mm') && oUnit === 'n')));
   if (!unitsComparable && gUnit && oUnit) {
     // Units of the same dimension can be compared after deterministic conversion (e.g. min <-> h).
     const gDim = inferDimension(gUnit);
@@ -483,4 +621,11 @@ export function matchCompatible(gold, ours) {
   return { compatible: true, reason: 'ok' };
 }
 
-export const ONTOLOGY_PROMPT = PROPERTIES.map((p) => `${p.name} (${p.unit}) — ${p.desc}`).join('\n');
+// The full prompt is the default (all metrics). A restricted extraction passes its enabled
+// property names so the model only sees metrics it is allowed to emit.
+export function ontologyPromptFor(enabled = null) {
+  const allow = enabled ? new Set(enabled) : null;
+  return PROPERTIES.filter((p) => !allow || allow.has(p.name))
+    .map((p) => `${p.name} (${p.unit}) — ${p.desc}`).join('\n');
+}
+export const ONTOLOGY_PROMPT = ontologyPromptFor(null);

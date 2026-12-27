@@ -1,5 +1,23 @@
 // Shared utilities: CSV, JSON repair, text normalization, atomic writes, concurrency.
-export const BUILD_MARK = 'fig-2-marker';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+// Single source of truth for the release number is package.json. Read it once at module load
+// so every batch output is stamped with the version of the installed plugin that wrote it.
+// (v0.8.2: also surfaced by the metrics settings endpoint for the sidebar quick entry.)
+function readPluginVersion() {
+  try {
+    const pkgFile = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'package.json');
+    const pkg = JSON.parse(fs.readFileSync(pkgFile, 'utf8'));
+    return pkg.version ? String(pkg.version) : 'unknown';
+  } catch {
+    return 'unknown';
+  }
+}
+
+export const PLUGIN_VERSION = readPluginVersion();
+export const BUILD_MARK = 'evidence-audit-v1';
 
 export function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -170,6 +188,145 @@ export function verifyEvidence(quote, pageText) {
     return { verified: true, confidence: 0.6, reason: 'prefix match' };
   }
   return { verified: false, confidence: 0, reason: 'not found in page text' };
+}
+
+// ---------- loop-tack specimen width (for force-only reports such as "3.2 N") ----------
+// Returns mm for a model-reported width. A bare number is interpreted as mm (the prompt asks
+// for millimetres); an explicit unit in the string ("1 in", "2.5 cm") is honoured.
+function parseWidthMm(v) {
+  if (v === null || v === undefined || v === '') return null;
+  let s = String(v).replace(',', '.').replace(/\s+/g, ' ').trim();
+  if (!s) return null;
+  if (/(?:mm|cm|in(?:ch(?:es)?)?)\s*(?:\/|·|⋅)\s*(?:min|s|sec|h)\b/i.test(s)) return null;
+  const m = s.match(/(\d+(?:\.\d+)?)/);
+  if (!m) return null;
+  let n = Number(m[1]);
+  if (!Number.isFinite(n)) return null;
+  if (/\b(?:in|inch|inches)\b|"/i.test(s) && !/\bmm\b/i.test(s)) n *= 25.4;
+  else if (/\bcm\b/i.test(s) && !/\bmm\b/i.test(s)) n *= 10;
+  else if (/(?:µm|μm|\bum\b)/i.test(s)) n *= 0.001;
+  return Number.isFinite(n) && n >= 1 && n <= 1000 ? n : null;
+}
+
+const WIDTH_UNIT_MM = { mm: 1, cm: 10, µm: 0.001, μm: 0.001, um: 0.001, nm: 0.000001, m: 1000, in: 25.4, inch: 25.4, inches: 25.4, '"': 25.4 };
+
+// True when the verbatim quote itself states the width value w (in any common unit).
+function quoteSupportsWidth(quote, w) {
+  const q = cleanText(quote || '').replace(/(\d),(\d)/g, '$1.$2');
+  const tol = Math.max(0.05, w * 0.01);
+  const widthWord = /\b(?:width|wide|dimension|dimensions)\b|宽度|宽为|宽约|试样尺寸|宽\s*\d/i;
+  for (const m of q.matchAll(/(\d+(?:\.\d+)?)\s*(?:-\s*)?(mm|cm|µm|μm|um|nm|m|inches?|inch|in|")(?![a-z/²³])/gi)) {
+    const val = Number(m[1]) * WIDTH_UNIT_MM[m[2].toLowerCase()];
+    if (!Number.isFinite(val) || Math.abs(val - w) > tol) continue;
+    // A length alone ("gauge length 50 mm", "300 mm/min") is not a width statement: require a
+    // width/dimension cue close to the measurement.
+    const around = q.slice(Math.max(0, (m.index || 0) - 40), (m.index || 0) + m[0].length + 40);
+    if (widthWord.test(around)) return true;
+  }
+  // Dimensions such as "25 × 100 mm" / "25 x 100 mm" where the unit follows the second number.
+  for (const m of q.matchAll(/(\d+(?:\.\d+)?)\s*(?:mm|cm|µm|μm|um|inches?|inch|in|")?\s*[×xX*]\s*\d+(?:\.\d+)?\s*(mm|cm|µm|μm|um|inches?|inch|in|")(?![a-z/²³])/gi)) {
+    const val = Number(m[1]) * WIDTH_UNIT_MM[m[2].toLowerCase()];
+    if (Number.isFinite(val) && Math.abs(val - w) <= tol) return true;
+  }
+  // Looser fallback for quotes like "width (mm): 25 ± 1" or "25-mm-wide" with spacing oddities.
+  if (widthWord.test(q) && /(?:mm|cm|µm|μm|um|inch|英寸)/i.test(q)) {
+    for (const m of q.matchAll(/\d+(?:\.\d+)?/g)) {
+      const around = q.slice(Math.max(0, (m.index || 0) - 40), (m.index || 0) + m[0].length + 40);
+      if (Math.abs(Number(m[0]) - w) <= tol && widthWord.test(around)) return true;
+    }
+  }
+  return false;
+}
+
+// Resolve a model-proposed loop-tack specimen width only when the width value is plausible AND
+// a verbatim quote found in the document states that width. Returns { widthMm, page, quote, note };
+// widthMm is null when absent/rejected (callers then fall back to the standard 25 mm assumption).
+export function resolveSpecimenWidth(source, pages = [], preferredPage = null) {
+  if (!source || typeof source !== 'object') return { widthMm: null, note: '' };
+  const rawWidth = source.specimen_width_mm ?? source.loop_tack_width_mm ?? source.loop_tack_specimen_width_mm ?? source.width_mm;
+  const present = rawWidth !== undefined && rawWidth !== null && rawWidth !== '';
+  if (!present) return { widthMm: null, note: '' };
+  const w = parseWidthMm(rawWidth);
+  if (w === null) return { widthMm: null, note: `model-reported loop tack specimen width "${String(rawWidth).slice(0, 30)}" is not a plausible width (1–1000 mm); ignored` };
+  const quote = String(source.width_evidence_quote ?? source.specimen_width_evidence_quote ?? source.width_quote ?? '').trim().slice(0, 500);
+  if (!quote) return { widthMm: null, note: `model reported loop tack width ${w} mm without verbatim width evidence; ignored, standard 25 mm assumption kept` };
+  if (!quoteSupportsWidth(quote, w)) return { widthMm: null, note: `width evidence quote does not state ${w} mm; width ignored, standard 25 mm assumption kept` };
+  const wantPage = Number(source.width_page ?? source.specimen_width_page ?? preferredPage);
+  const ordered = [];
+  for (const p of pages || []) if (p && p.num === wantPage) ordered.push(p);
+  for (const p of pages || []) if (p && p.num !== wantPage) ordered.push(p);
+  for (const p of ordered) {
+    const r = verifyEvidence(quote, p.text || '');
+    if (r.verified) return { widthMm: w, page: p.num, quote, note: '' };
+  }
+  return { widthMm: null, note: `width evidence quote not found in document text; width ${w} mm ignored, standard 25 mm assumption kept` };
+}
+
+function widthMeasurementIn(text) {
+  return /(?:\d+(?:\.\d+)?\s*(?:-\s*)?(?:mm|cm|in(?:ch(?:es)?)?)(?![a-z/²³])|\d+(?:\.\d+)?\s*[×xX*]\s*\d+(?:\.\d+)?\s*(?:mm|cm|in(?:ch(?:es)?)?)(?![a-z/²³]))/i.test(text);
+}
+
+// Doc-level clues so a model reading a table chunk can find a specimen width that is stated in
+// Methods on another page. Snippets are continuous verbatim windows; the model still has to copy
+// the quote and the deterministic resolver above verifies it against the PDF text.
+export function loopTackWidthClues(pages = [], max = 3) {
+  const out = [];
+  const seen = new Set();
+  const add = (page, snippet, score) => {
+    const s = snippet.replace(/\s+/g, ' ').trim();
+    if (s.length < 12 || !widthMeasurementIn(s)) return;
+    const key = normForMatch(s);
+    if (seen.has(key) || out.some((o) => { const k = normForMatch(o.snippet); return k.includes(key) || key.includes(k); })) return;
+    seen.add(key);
+    out.push({ page, snippet: s.length > 300 ? s.slice(0, 300) : s, score });
+  };
+  for (const p of pages || []) {
+    const flat = cleanText(p.text || '').replace(/\s+/g, ' ');
+    if (!flat) continue;
+    // 1) Closest windows around explicit loop-tack mentions (higher score when width is nearby).
+    const re = /(?:loop\s*tack(?:ing)?|环形初粘(?:力)?)/gi;
+    let m;
+    while ((m = re.exec(flat)) && out.length < max * 4) {
+      const before = flat.slice(Math.max(0, m.index - 200), m.index);
+      const after = flat.slice(m.index + m[0].length, Math.min(flat.length, m.index + m[0].length + 240));
+      const win = `${before}${flat.slice(m.index, m.index + m[0].length)}${after}`.trim();
+      if (!widthMeasurementIn(win)) continue;
+      // Pick a width-anchored measurement inside the window (not a gauge length or other mm
+      // figure that merely happens to sit near a loop-tack mention).
+      const candRe = /(?:\d+(?:\.\d+)?\s*(?:-\s*)?(?:mm|cm|in(?:ch(?:es)?)?)(?![a-z/²³])|\d+(?:\.\d+)?\s*[×xX*]\s*\d+(?:\.\d+)?\s*(?:mm|cm|in(?:ch(?:es)?)?)(?![a-z/²³]))/gi;
+      let wm = null;
+      let cm;
+      while ((cm = candRe.exec(win)) !== null) {
+        const w = parseWidthMm(cm[0]);
+        if (w === null) continue;
+        const local = win.slice(Math.max(0, cm.index - 55), Math.min(win.length, cm.index + cm[0].length + 40));
+        if (quoteSupportsWidth(local, w)) { wm = cm; break; }
+      }
+      if (!wm) continue;
+      // make the snippet continuous and center-clipped rather than inserting an ellipsis inside
+      const center = wm ? (wm.index || 0) + Math.floor(wm[0].length / 2) : Math.floor(win.length / 2);
+      const start = Math.max(0, center - 150);
+      const snippet = win.slice(start, start + 300);
+      const near = /(?:loop\s*tack|环形初粘)[^.]{0,100}$/i.test(before) || /^(?:[^.]{0,100})(?:width|wide|cut|strip|specimen|宽)/i.test(after);
+      add(p.num, snippet, near ? 2 : 1);
+    }
+    // 2) Generic specimen-dimension sentences (may apply to peel too; only a lead for the model).
+    const sentences = flat.split(/(?<=[.!?])\s+/);
+    for (const s of sentences) {
+      if (!widthMeasurementIn(s)) continue;
+      if (!/\b(?:width|wide|cut(?:\s+into)?|dimension|specimen|strip|tape|film|sample)\b|宽度|宽为|试样|胶带/i.test(s)) continue;
+      if (/\b(?:peel(?:ing)?|probe|tensile|shear|holding)\b/i.test(s) && !/\b(?:loop)\b|环形/i.test(s)) continue;
+      add(p.num, s.trim(), 0);
+    }
+  }
+  out.sort((a, b) => b.score - a.score);
+  const picked = [];
+  for (const c of out) {
+    if (picked.length >= max) break;
+    if (picked.some((o) => o.page === c.page && (normForMatch(o.snippet).includes(normForMatch(c.snippet).slice(0, 30)) || normForMatch(c.snippet).includes(normForMatch(o.snippet).slice(0, 30))))) continue;
+    picked.push(c);
+  }
+  return picked;
 }
 
 export function roundSig(value, digits = 6) {

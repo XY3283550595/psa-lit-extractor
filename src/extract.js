@@ -4,15 +4,31 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { readPdfPages, guessDoi, guessYear } from './pdf.js';
 import { readZoteroItems, listPdfs } from './zotero.js';
-import { canonicalProperty, standardizeValue, PROPERTY_MAP, propertyFamily, normalizeUnitString } from './ontology.js';
+import { activeProperty, standardizeValue, PROPERTY_MAP, propertyFamily, normalizeUnitString, inferDimension } from './ontology.js';
 import {
   cleanText, parseJsonLoose, verifyEvidence, roundSig, normLabel, batchId, fmtDate,
-  makeLogger, mapLimit, safeFileName,
+  makeLogger, mapLimit, safeFileName, resolveSpecimenWidth, loopTackWidthClues,
+  PLUGIN_VERSION, BUILD_MARK,
 } from './util.js';
 import { writeBatchFiles, writeJsonAtomic, BATCH_FILES } from './export.js';
-import { SAMPLE_SYSTEM, sampleUser, OBS_SYSTEM, obsUser } from './prompts.js';
+import { sampleSystemFor, sampleUserForEnabled, obsSystemFor, obsUserForEnabled, RECONCILE_SYSTEM, reconcileUser } from './prompts.js';
 import { extractFigureObservations } from './figures.js';
 import { docCacheKey, readCachedDoc, writeCachedDoc } from './cache.js';
+import { normalizeEnabledMetrics, metricEnabled } from './metrics.js';
+import {
+  normalizeEnabledFormulationAspects, applyFormulationScope,
+} from './formulation_scope.js';
+import {
+  isProbeProperty, normalizeProbeCondition, verifyProbeConditionEvidence, probeConditionKey, probeConditionRow,
+} from './probe.js';
+import {
+  normalizeTestCondition, verifyTestConditionEvidence, testConditionKey, testConditionRow,
+} from './conditions.js';
+import { normalizeComponents, mergeComponents, resolveSampleLabel } from './formulation.js';
+import {
+  normalizeProcessSteps, normalizeFormulationContext, mergeProcessSteps, mergeFormulationContext,
+  verifyContextEvidence, PROCESS_NUMERIC_FIELDS,
+} from './context.js';
 
 // ---------- helpers ----------
 function asStr(v, max = 3000) {
@@ -152,10 +168,10 @@ export function buildDocHints(pages) {
   const hasN25 = /N\s*[.\/·]\s*25\s*mm|N\s*\/\s*25\s*mm/i.test(flat);
   const n25 = hintSnippets(flat, /N\s*[.\/·]\s*25\s*mm(?:\s*-\s*1)?/gi, 3, 60);
   const nm = hintSnippets(flat, /N\s*\/\s*mm(?:\.?\s*-\s*1)?|N\s*m\s*[-−]\s*1/gi, 2, 50);
-  if (n25.length) lines.push(`- 剥离强度单位：原文出现 N/25 mm 写法（…${n25[0]}…）。表头未标单位的剥离强度按 N/25 mm 记录（unit_original="N/25 mm"，换算 N/m 为 ×40），不得写成 "N"。`);
-  if (nm.length) lines.push(`- 剥离强度单位：原文出现 N/m 写法（…${nm[0]}…）。`);
+  if (n25.length) lines.push(`- 剥离强度单位：原文出现 N/25 mm 写法（…${n25[0]}…）。表头未标单位的剥离强度按 N/25 mm 记录（unit_original="N/25 mm"，换算 N/mm 为 ×0.04），不得写成 "N"。`);
+  if (nm.length) lines.push(`- 剥离强度单位：原文出现 N/mm 或 N/m 写法（…${nm[0]}…）；标准单位统一为 N/mm（N/m ÷1000）。`);
   const gf25 = hintSnippets(flat, /gf\s*[\/·]\s*25\s*mm/gi, 3, 60);
-  if (gf25.length) lines.push(`- 剥离强度单位：原文出现 gf/25 mm 写法（…${gf25[0]}…）。凡剥离强度以克力报告且上下文/表头为每 25 mm 宽度时，unit_original 必须写 "gf/25 mm"（换算 N/m 为 ×0.392266），不要只写 "gf"。`);
+  if (gf25.length) lines.push(`- 剥离强度单位：原文出现 gf/25 mm 写法（…${gf25[0]}…）。凡剥离强度以克力报告且上下文/表头为每 25 mm 宽度时，unit_original 必须写 "gf/25 mm"（换算 N/mm 为 ×0.000392266），不要只写 "gf"。`);
   const subj = [];
   for (const snip of hintSnippets(flat, /(?:adhered to|bonded to|coated on|test panel|test substrate|peel(?:ed)? from|substrate(?:s)? (?:was|were|used))[^.]{0,120}/gi, 6, 0)) {
     if (/stainless|steel|\bPE\b|polyethylene|glass|PET|polyester|PMMA|alumin(?:i)?um|polypropylene|\bPP\b/i.test(snip) && !subj.includes(snip)) subj.push(snip);
@@ -164,17 +180,19 @@ export function buildDocHints(pages) {
     if (!subj.some((x) => x.includes(snip) || snip.includes(x))) subj.push(snip);
   }
   if (subj.length) lines.push(`- 基材线索：${subj.slice(0, 4).map((x) => `“${x}”`).join('；')}。请按样品/表格/图注对应填 substrate，不要跨样品混用。`);
-  const contact = hintSnippets(flat, /contact\s+angles?[^.]{0,160}/gi, 5, 20, /\d/);
-  if (contact.length) lines.push(`- 接触角线索：${contact.map((x) => `“${x}”`).join('；')}。`);
-  const tg = hintSnippets(flat, /(?:\bTg\b|glass transition temperature)[^.]{0,140}/gi, 2, 20, /\d/);
-  if (tg.length) lines.push(`- Tg 线索（注意原文负号）：${tg.map((x) => `“${x}”`).join('；')}。`);
   const hold = hintSnippets(flat, /(?:holding\s+(?:power|time|strength)|adhesive-holding\s+time)[^.]{0,80}?\d+(?:\.\d+)?\s*(?:min|mins|minutes|h|hr|hours?)\b/gi, 3, 30);
-  if (hold.length) lines.push(`- 持粘线索：${hold.map((x) => `“${x}”`).join('；')}。`);
+  if (hold.length) lines.push(`- 持粘失效时间线索（统一记录为 holding_time，标准单位 min；h ×60）：${hold.map((x) => `“${x}”`).join('；')}。`);
+  const disp = hintSnippets(flat, /(?:displacement|creep\s+displacement|sag(?:ging)?\s+distance|slip\s+distance)[^.]{0,100}?\d+(?:\.\d+)?\s*(?:mm|µm|μm|um|cm|in)\b/gi, 3, 30);
+  if (disp.length) lines.push(`- 持粘位移线索（记录为 holding_displacement，标准单位 mm；规定时间写入 condition）：${disp.map((x) => `“${x}”`).join('；')}。`);
   const angle = hintSnippets(flat, /(?:180|90)\s*[°◦]\s*(?:peel|peeling)|peel[^.]{0,40}(?:180|90)\s*[°◦]/gi, 2, 30);
   if (angle.length) lines.push(`- 剥离角度线索：${angle.map((x) => `“${x}”`).join('；')}。`);
+  const loopWidths = loopTackWidthClues(pages, 3);
+  if (loopWidths.length) {
+    lines.push(`- 环形初粘试样宽度线索（原文可能只是在正文/Methods 说明试样宽度，而数据以力 N 报告；仅当线索确实指环形初粘试样时使用）：${loopWidths.map((x) => `[p.${x.page}] “${x.snippet}”`).join('；')}。若用于环形初粘，specimen_width_mm 填换算后的毫米数（如 25、2.5 cm→25、1 in→25.4），width_evidence_quote 逐字复制上述/本片段中说明宽度的连续原文，width_page 填其页码；标准值 = 原文力换算为 N 后 × 25 ÷ specimen_width_mm。若宽度线索不适用或未明确给宽度，specimen_width_mm 留空。`);
+  }
   let text = lines.join('\n');
-  if (text.length > 1800) text = text.slice(0, 1790) + '…';
-  return { text, hasN25 };
+  if (text.length > 3600) text = text.slice(0, 3590) + '…';
+  return { text, hasN25, loopWidths };
 }
 
 // Split one chunk in two at a page boundary (falls back to a line boundary) so a
@@ -430,17 +448,21 @@ function validPage(v, doc) {
   return n;
 }
 
-function normSample(raw, chunk, doc) {
+function normSample(raw, chunk, doc, enabled = null) {
   if (!raw || typeof raw !== 'object') return null;
   const label = asStr(raw.sample_label ?? raw.label ?? raw.name, 80).trim();
   if (!label) return null;
   const page = validPage(raw.page, doc) ?? chunk.pageNums[0] ?? 1;
   const evidence = asStr(raw.evidence, 200);
-  return {
+  const sample = {
     sample_label: label,
     system: asStr(raw.system, 80),
     subsystem: '',
     formulation: asStr(raw.formulation, 3000),
+    components: normalizeComponents(raw.components),
+    process_steps: normalizeProcessSteps(raw.process_steps),
+    formulation_context: normalizeFormulationContext(raw.formulation_context),
+    aliases: [],
     formulation_raw: asStr(raw.formulation_raw, 4000),
     process: asStr(raw.process, 1500),
     process_raw: asStr(raw.process_raw, 2000),
@@ -453,23 +475,39 @@ function normSample(raw, chunk, doc) {
     si_status: /supporting|\bSI\b|补充信息|支撑信息/i.test(evidence) ? 'referenced_si' : 'unknown',
     notes: asStr(raw.notes, 500),
   };
+  return applyFormulationScope(sample, enabled);
 }
 
-function normObservation(raw, chunk, doc) {
+export function normObservation(raw, chunk, doc, enabled = null) {
   if (!raw || typeof raw !== 'object') return null;
   const propRaw = asStr(raw.property ?? raw.property_name, 80);
   if (!propRaw) return null;
   const label = asStr(raw.sample_label ?? raw.sample, 80).trim();
   const valOrig = parseNum(raw.value_original ?? raw.value);
   if (valOrig === null) return null;
-  const prop = canonicalProperty(propRaw);
+  // Only the active core-performance ontology is emitted by new extractions; legacy/out-of-scope
+  // properties returned by the model are dropped. Common legacy names for in-scope metrics are
+  // coerced to their active property and standardized to the unified unit.
+  const prop = activeProperty(propRaw);
+  if (!prop) return null;
+  // User-selected extraction scope: disabled metrics are dropped even if the model ignored the
+  // restricted prompt. Direct callers that omit `enabled` keep the historical full-scope default.
+  if (!metricEnabled(prop, enabled)) return null;
   const inOntology = PROPERTY_MAP.has(prop);
   const unitOrig = asStr(raw.unit_original ?? raw.unit, 50).replace(/\s+/g, ' ');
   const modelStd = parseNum(raw.value_standard);
   const modelStdUnit = asStr(raw.unit_standard, 50);
+  let widthInfo = { widthMm: null, note: '' };
   let std;
   if (inOntology) {
-    std = standardizeValue(prop, valOrig, unitOrig, modelStd, modelStdUnit);
+    const opts = {};
+    // Bare-force loop tack: use the specimen width only when a verbatim quote in the document
+    // supports it; otherwise standardizeValue keeps the 25 mm standard-width assumption.
+    if (prop === 'loop_tack' && inferDimension(unitOrig) === 'force') {
+      widthInfo = resolveSpecimenWidth(raw, doc.pages || [], raw.page ?? null);
+      if (widthInfo.widthMm) opts.widthMm = widthInfo.widthMm;
+    }
+    std = standardizeValue(prop, valOrig, unitOrig, modelStd, modelStdUnit, opts);
   } else {
     std = {
       value: modelStd ?? valOrig,
@@ -482,6 +520,11 @@ function normObservation(raw, chunk, doc) {
   if (asStr(raw.notes, 500)) notes.push(asStr(raw.notes, 500));
   if (prop !== propRaw && !prop.startsWith('other:')) notes.push(`property normalized: ${propRaw} -> ${prop}`);
   if (std.note) notes.push(std.note);
+  if (widthInfo.widthMm) {
+    notes.push(`环形初粘试样宽度 ${widthInfo.widthMm} mm 有原文逐字依据（p.${widthInfo.page}）：“${widthInfo.quote}”；按 力×25/宽度 换算为 N/25mm`);
+  } else if (widthInfo.note) {
+    notes.push(widthInfo.note);
+  }
 
   let page = validPage(raw.page, doc);
   if (page === null) page = chunk.pageNums[0] ?? 1;
@@ -507,6 +550,18 @@ function normObservation(raw, chunk, doc) {
   let level = asStr(raw.data_level, 20).toLowerCase();
   if (!/^(table|text)$/.test(level)) level = /table|表/i.test(ev) ? 'table' : 'text';
 
+  let condition = asStr(raw.condition, 300);
+  if (widthInfo.widthMm && !/\b(?:width|wide)\b|宽/i.test(condition)) {
+    condition = [condition, `loop tack specimen width ${widthInfo.widthMm} mm`].filter(Boolean).join('; ').slice(0, 300);
+  }
+  const tempC = parseTemp(raw.test_temperature_C ?? raw.test_temperature);
+  const probeCondition = isProbeProperty(prop) && raw.probe_condition && typeof raw.probe_condition === 'object' && !Array.isArray(raw.probe_condition)
+    ? normalizeProbeCondition(raw.probe_condition, { fallbackTemperatureC: tempC, fallbackPage: page })
+    : null;
+  const testCondition = !isProbeProperty(prop) && raw.test_condition && typeof raw.test_condition === 'object' && !Array.isArray(raw.test_condition)
+    ? normalizeTestCondition(raw.test_condition, { property: prop, angle, fallbackTemperatureC: tempC, fallbackPage: page })
+    : null;
+
   return {
     sample_label: label,
     property: prop,
@@ -519,14 +574,16 @@ function normObservation(raw, chunk, doc) {
     angle_basis: angleBasis,
     substrate: asStr(raw.substrate, 120),
     test_method: asStr(raw.test_method, 200),
-    test_temperature_C: parseTemp(raw.test_temperature_C ?? raw.test_temperature),
-    condition: asStr(raw.condition, 300),
+    test_temperature_C: tempC,
+    condition,
     data_level: level,
     evidence: ev,
     evidence_quote: quote,
     page,
     notes: notes.filter(Boolean).join('; '),
     is_estimated: asBool(raw.is_estimated),
+    ...(probeCondition ? { probe_condition: probeCondition } : {}),
+    ...(testCondition ? { test_condition: testCondition } : {}),
     _chunkPages: chunk.pageNums.slice(),
     _unitConverted: std.converted,
     _conversionNote: std.note || '',
@@ -551,13 +608,72 @@ function verifyObsEvidence(obs, doc) {
   return { verified: false, page: obs.page, confidence: 0 };
 }
 
+// ---------- sample-label reconciliation ----------
+function labelContextSnippet(label, pages) {
+  const needle = String(label || '').replace(/\s+/g, ' ').trim();
+  if (!needle) return '';
+  for (const p of pages || []) {
+    const text = String(p.text || '').replace(/\s+/g, ' ');
+    const at = text.indexOf(needle);
+    if (at < 0) continue;
+    return text.slice(Math.max(0, at - 90), Math.min(text.length, at + needle.length + 150)).trim();
+  }
+  return '';
+}
+
+function addSampleAlias(sample, rawLabel) {
+  const label = asStr(rawLabel, 80).trim();
+  if (!sample || !label) return;
+  if (normLabel(label) === normLabel(sample.sample_label)) return;
+  if (!Array.isArray(sample.aliases)) sample.aliases = [];
+  if (!sample.aliases.some((a) => normLabel(a) === normLabel(label))) sample.aliases.push(label);
+}
+
+// Only leftover labels reach this semantic reconciliation pass. The model may map a descriptive
+// label to an existing sample, or return null (which keeps the visible auto-created fallback).
+export async function reconcileLabels({ doc, llm, samples, unmatched, log = () => {}, cfg = {} }) {
+  const mapped = new Map();
+  if (!unmatched.length || !samples.length || cfg.reconcileLinks === false) return mapped;
+  const batchSize = 24;
+  for (let start = 0; start < unmatched.length; start += batchSize) {
+    const group = unmatched.slice(start, start + batchSize);
+    try {
+      const { obj } = await askJson(llm, {
+        system: RECONCILE_SYSTEM,
+        user: reconcileUser(doc, samples, group),
+        label: `[${doc.key}] 标签对齐 ${start + 1}-${start + group.length}`,
+        expectKey: 'links',
+        log,
+      });
+      const byKey = new Map(group.map((u) => [normLabel(u.label), u]));
+      for (const link of Array.isArray(obj.links) ? obj.links : []) {
+        if (!link || typeof link !== 'object') continue;
+        const key = normLabel(link.observation_label ?? link.label ?? '');
+        if (!byKey.has(key)) continue;
+        if (/low|低/i.test(String(link.confidence || ''))) continue;
+        const idx = Number(link.sample_index);
+        if (!Number.isInteger(idx) || idx < 1 || idx > samples.length) continue;
+        mapped.set(key, samples[idx - 1]);
+      }
+    } catch (err) {
+      log(`[${doc.key}] 标签对齐模型调用失败（保留自动补建）: ${err?.message || err}`, 'warn');
+    }
+  }
+  if (mapped.size) log(`[${doc.key}] 标签对齐：${unmatched.length} 个未匹配标签中，模型确认 ${mapped.size} 个对应已有样品`);
+  return mapped;
+}
+
 // ---------- per-document extraction ----------
 export async function extractDocument(docInfo, cfg, llm, log, docIndex = 0) {
   const started = Date.now();
+  const enabledMetrics = normalizeEnabledMetrics(cfg.enabledMetrics);
+  const enabledSet = new Set(enabledMetrics);
+  const enabledFormulationAspects = normalizeEnabledFormulationAspects(cfg.enabledFormulationAspects);
   const doc = {
     key: '',
     title: docInfo.title || path.basename(docInfo.file, path.extname(docInfo.file)),
     doi: docInfo.doi || '',
+    pluginVersion: PLUGIN_VERSION,
     year: docInfo.year ?? null,
     source: docInfo.source || 'local_pdf',
     file: docInfo.file,
@@ -637,6 +753,10 @@ export async function extractDocument(docInfo, cfg, llm, log, docIndex = 0) {
     }
     if (s.formulation_raw && s.formulation_raw.length > (prev.formulation_raw || '').length) prev.formulation_raw = s.formulation_raw;
     if (s.process_raw && s.process_raw.length > (prev.process_raw || '').length) prev.process_raw = s.process_raw;
+    prev.components = mergeComponents(prev.components, s.components);
+    prev.process_steps = mergeProcessSteps(prev.process_steps, s.process_steps);
+    prev.formulation_context = mergeFormulationContext(prev.formulation_context, s.formulation_context);
+    if (!Array.isArray(prev.aliases)) prev.aliases = [];
   };
   if (sampleChunks.length) {
     const sampleResults = await mapLimit(sampleChunks, Math.max(1, cfg.concurrency), async (chunk, i) => {
@@ -648,13 +768,13 @@ export async function extractDocument(docInfo, cfg, llm, log, docIndex = 0) {
           label,
           ask: async (ch, lbl) => {
             const { obj } = await askJson(llm, {
-              system: SAMPLE_SYSTEM,
-              user: sampleUser(doc, ch, i, sampleChunks.length),
+              system: sampleSystemFor(enabledFormulationAspects),
+              user: sampleUserForEnabled(doc, ch, i, sampleChunks.length, enabledFormulationAspects),
               label: lbl,
               expectKey: 'samples',
               log,
             });
-            return (Array.isArray(obj.samples) ? obj.samples : []).map((raw) => normSample(raw, ch, doc)).filter(Boolean);
+            return (Array.isArray(obj.samples) ? obj.samples : []).map((raw) => normSample(raw, ch, doc, enabledFormulationAspects)).filter(Boolean);
           },
         });
         return samples;
@@ -673,6 +793,7 @@ export async function extractDocument(docInfo, cfg, llm, log, docIndex = 0) {
     });
   }
   doc.samples = [...sampleByKey.values()].sort((a, b) => (a._order ?? 0) - (b._order ?? 0));
+  for (const s of doc.samples) verifyContextEvidence(s, pages);
 
   // Pass B: observations
   const obsChunks = chunkPages(contentPages, cfg.chunkChars);
@@ -688,13 +809,13 @@ export async function extractDocument(docInfo, cfg, llm, log, docIndex = 0) {
           label,
           ask: async (ch, lbl) => {
             const { obj } = await askJson(llm, {
-              system: OBS_SYSTEM,
-              user: obsUser(doc, ch, i, obsChunks.length, sampleLabels, docHints.text),
+              system: obsSystemFor(enabledMetrics),
+              user: obsUserForEnabled(doc, ch, i, obsChunks.length, sampleLabels, docHints.text, enabledMetrics),
               label: lbl,
               expectKey: 'observations',
               log,
             });
-            return (obj.observations || []).map((raw) => normObservation(raw, ch, doc)).filter(Boolean);
+            return (obj.observations || []).map((raw) => normObservation(raw, ch, doc, enabledSet)).filter(Boolean);
           },
         });
       } catch (err) {
@@ -714,7 +835,7 @@ export async function extractDocument(docInfo, cfg, llm, log, docIndex = 0) {
   // Pass C: figures (vision). Render figure-caption pages and read chart data points.
   const pageTextByPage = new Map(pages.map((p) => [p.num, p.text || '']));
   try {
-    const figRes = await extractFigureObservations({ doc, cfg, llm, log, sampleLabels, pageTextByPage });
+    const figRes = await extractFigureObservations({ doc, cfg, llm, log, sampleLabels, pageTextByPage, loopWidthClues: docHints.loopWidths, enabled: enabledMetrics });
     allObs.push(...figRes.observations);
     doc.figureReport = figRes.report;
     doc.chunkCounts.figures = figRes.report.observations;
@@ -738,36 +859,72 @@ export async function extractDocument(docInfo, cfg, llm, log, docIndex = 0) {
       o.value_standard = roundSig(std.value, 6);
       o.unit_standard = std.unit;
       o.unit_original = 'N/25 mm';
-      o.notes = [o.notes, `原文未给单位（或仅写 "${u}"），按全文 N/25 mm 线索推断并换算为 N/m`].filter(Boolean).join('; ');
+      o.notes = [o.notes, `原文未给单位（或仅写 "${u}"），按全文 N/25 mm 线索推断并换算为 N/mm`].filter(Boolean).join('; ');
       o._unitInferred = true;
     }
   }
 
-  // match labels to samples (auto-create where missing) + verify evidence + dedupe
-  const autoSamples = [];
-  const findSample = (label) => {
+  // Label resolution: deterministic exact/alias first, then one batched semantic pass for
+  // descriptive leftovers, then a clearly marked auto-created sample as the last resort.
+  const findVisibleSample = (label) => {
     const k = normLabel(label);
-    if (k && sampleByKey.has(k)) return sampleByKey.get(k);
-    if (k.length >= 3) {
-      for (const [key, s] of sampleByKey) {
-        if (key.length >= 3 && (key.includes(k) || k.includes(key))) return s;
-      }
+    if (!k) return null;
+    if (sampleByKey.has(k)) return { sample: sampleByKey.get(k), method: 'exact' };
+    for (const s of sampleByKey.values()) {
+      if ((s.aliases || []).some((a) => normLabel(a) === k)) return { sample: s, method: 'alias' };
     }
-    return null;
+    const resolved = resolveSampleLabel(label, [...sampleByKey.values()]);
+    return resolved ? { sample: resolved.sample, method: resolved.method === 'exact' ? 'exact' : 'alias' } : null;
   };
-  const dedupe = new Map();
-  const obsKey = (o) => [normLabel(o.sample_label), o.property, o.value_standard ?? '', o.unit_standard || '', o.peel_angle || '', normLabel(o.substrate), normLabel(o.condition)].join('|');
-  let dropped = 0;
+  const genericLabel = (label) => !String(label || '').trim() || /^(未命名(?:样品)?|样品|sample|unknown|n\/a)$/i.test(String(label).trim());
+  const unmatchedMap = new Map();
   for (const o of allObs) {
-    let matched = o.sample_label ? findSample(o.sample_label) : null;
+    const rawLabel = o.sample_label || '未命名样品';
+    o._raw_label = rawLabel;
+    const found = findVisibleSample(rawLabel);
+    if (found) {
+      o._sample = found.sample;
+      if (normLabel(rawLabel) !== normLabel(found.sample.sample_label)) addSampleAlias(found.sample, rawLabel);
+      o._link_status = found.method === 'exact' ? 'exact' : 'alias';
+    } else if (!genericLabel(rawLabel)) {
+      const key = normLabel(rawLabel) || rawLabel;
+      if (!unmatchedMap.has(key)) unmatchedMap.set(key, { label: rawLabel, key, observations: [], context: '' });
+      unmatchedMap.get(key).observations.push(o);
+    }
+  }
+  const unmatched = [...unmatchedMap.values()];
+  for (const u of unmatched) u.context = labelContextSnippet(u.label, pages);
+  const semanticLinks = await reconcileLabels({
+    doc, llm, samples: [...sampleByKey.values()], unmatched, log: (m, lv) => log(m, lv), cfg,
+  });
+  for (const u of unmatched) {
+    if (!semanticLinks.has(u.key)) continue;
+    const target = semanticLinks.get(u.key);
+    if (!sampleByKey.has(normLabel(target.sample_label)) && ![...sampleByKey.values()].includes(target)) continue;
+    addSampleAlias(target, u.label);
+    for (const o of u.observations) {
+      o._sample = target;
+      o._link_status = 'llm_matched';
+    }
+  }
+
+  // unresolved labels stay visible as auto-created samples; they are never merged by substring
+  const autoSamples = [];
+  for (const o of allObs) {
+    if (o._sample) continue;
+    const rawLabel = o._raw_label || o.sample_label || '未命名样品';
+    const key = normLabel(rawLabel) || `auto${autoSamples.length + 1}`;
+    let matched = sampleByKey.get(key);
     if (!matched) {
-      const label = o.sample_label || '未命名样品';
-      const key = normLabel(label) || `auto${autoSamples.length + 1}`;
       matched = {
-        sample_label: label,
+        sample_label: rawLabel,
         system: '',
         subsystem: '',
         formulation: '',
+        components: [],
+        process_steps: [],
+        formulation_context: [],
+        aliases: [],
         formulation_raw: '',
         process: '',
         process_raw: '',
@@ -785,17 +942,36 @@ export async function extractDocument(docInfo, cfg, llm, log, docIndex = 0) {
       };
       autoSamples.push(matched);
       sampleByKey.set(key, matched);
-      sampleLabels.push(label);
+      sampleLabels.push(rawLabel);
     }
-    if (!o.sample_label) o.sample_label = matched.sample_label;
-    o.sample_label = matched.sample_label;
     o._sample = matched;
+    o._link_status = 'auto_created';
+  }
+
+  // link canonical labels + verify evidence + dedupe
+  const dedupe = new Map();
+  const obsKey = (o) => [normLabel(o.sample_label), o.property, o.value_standard ?? '', o.unit_standard || '', o.peel_angle || '', normLabel(o.substrate), normLabel(o.condition), probeConditionKey(o.probe_condition), testConditionKey(o.test_condition)].join('|');
+  let dropped = 0;
+  for (const o of allObs) {
+    const matched = o._sample;
+    if (!matched) continue;
+    o.sample_label_original = o._raw_label || o.sample_label || matched.sample_label;
+    o.sample_label = matched.sample_label;
+    if (!matched.system && o.system) matched.system = o.system;
 
     const v = verifyObsEvidence(o, doc);
     o.evidence_verified = v.verified;
     if (v.verified && v.page !== o.page) o.page = v.page;
     const flags = [];
     if (!v.verified) flags.push('unverified');
+    if (o.probe_condition) {
+      verifyProbeConditionEvidence(o.probe_condition, doc.pages, o.page);
+      if (!o.probe_condition.probe_condition_verified) flags.push('probe_condition_unverified');
+    }
+    if (o.test_condition) {
+      verifyTestConditionEvidence(o.test_condition, doc.pages, o.page);
+      if (!o.test_condition.condition_evidence_verified) flags.push('test_condition_unverified');
+    }
     if (o.is_estimated) flags.push(o.data_level === 'figure' ? 'figure_read' : 'model_predicted');
     if (o._conversionNote) flags.push('unit_check');
     if (!o.unit_original) flags.push('unit_missing');
@@ -833,13 +1009,16 @@ export async function extractDocument(docInfo, cfg, llm, log, docIndex = 0) {
   doc.deduped = dropped;
   doc.durationMs = Date.now() - started;
   doc.model = llm.state.lastBackend || '';
+  // Disabled formulation aspects must not survive in any sample, including auto-created
+  // observation-only samples added while linking labels.
+  for (const sample of doc.samples || []) applyFormulationScope(sample, enabledFormulationAspects);
   if (doc.errors.length && !doc.samples.length && !doc.observations.length) {
     doc.status = 'failed';
     doc.error = doc.errors[0];
   } else {
     doc.status = 'done';
   }
-  log(`[${doc.key}] 完成：${doc.samples.length} 样品 / ${doc.observations.length} 观测（证据核验 ${doc.observations.filter((o) => o.evidence_verified).length}/${doc.observations.length}），耗时 ${((Date.now() - started) / 1000).toFixed(1)}s`);
+  log(`[${doc.key}] 完成：${doc.samples.length} 样品 / ${doc.observations.length} 观测 / ${doc.observations.filter((o) => o.probe_condition).length} 条探针条件（证据核验 ${doc.observations.filter((o) => o.evidence_verified).length}/${doc.observations.length}），耗时 ${((Date.now() - started) / 1000).toFixed(1)}s`);
   return doc;
 }
 
@@ -848,6 +1027,7 @@ function makeProgress(batchDir, batch, log) {
   const state = {
     batchId: batch,
     batchDir,
+    pluginVersion: PLUGIN_VERSION,
     status: 'running',
     stage: 'init',
     done: 0,
@@ -884,26 +1064,43 @@ export function readProgress(batchDir) {
 }
 
 // ---------- ids + finalize ----------
-function assignIds(result) {
-  const short = result.batchId.replace(/^NB-/, '');
+export function assignIds(result) {
   const date = result.createdAt;
   const samples = [];
   const observations = [];
+  const probeConditions = [];
+  const testConditions = [];
+  const components = [];
+  const processSteps = [];
+  const formulationContext = [];
+  let formulationSeq = 0;
+  let autoSeq = 0;
+  let obsSeq = 0;
   result.docs.forEach((doc, di) => {
     const docMap = new Map();
-    (doc.samples || []).forEach((s, si) => {
-      const sid = `S-${short}-${di + 1}${String(si + 1).padStart(2, '0')}`;
+    (doc.samples || []).forEach((s) => {
+      const isAuto = (s.sample_role || 'formulation') === 'auto_created';
+      const sid = isAuto ? `U${String(++autoSeq).padStart(3, '0')}` : `F${String(++formulationSeq).padStart(3, '0')}`;
       docMap.set(s, sid);
+      const comps = Array.isArray(s.components) ? s.components : [];
+      const aliasList = Array.isArray(s.aliases) ? s.aliases : [];
+      const steps = Array.isArray(s.process_steps) ? s.process_steps : [];
+      const context = Array.isArray(s.formulation_context) ? s.formulation_context : [];
       samples.push({
         batch_id: result.batchId,
         sample_id: sid,
+        sample_label: s.sample_label || '',
+        aliases: aliasList.join('; '),
+        component_count: comps.length,
+        components_json: JSON.stringify(comps),
+        process_step_count: steps.length,
+        formulation_context_count: context.length,
         doi: doc.doi || '',
         source: doc.source || '',
         year: doc.year ?? '',
         title: doc.title || '',
         system: s.system || '',
         subsystem: s.subsystem || '',
-        sample_label: s.sample_label || '',
         substrates: s.substrates || '',
         formulation: s.formulation || '',
         process: s.process || '',
@@ -924,15 +1121,63 @@ function assignIds(result) {
         extracted_at: date,
         evidence_verified: s._verify === false ? false : (s._verify === true ? true : ''),
       });
+      comps.forEach((c, ci) => {
+        components.push({
+          batch_id: result.batchId,
+          sample_id: sid,
+          component_index: ci + 1,
+          name: c.name || '',
+          role: c.role || 'unknown',
+          amount_value: c.amount_value ?? '',
+          amount_text: c.amount_text ?? '',
+          unit: c.unit || '',
+          basis: c.basis || '',
+          note: c.note || '',
+        });
+      });
+      steps.forEach((st, si) => {
+        const row = {
+          batch_id: result.batchId,
+          sample_id: sid,
+          step_index: si + 1,
+          step_type: st.step_type || 'unknown',
+          operation: st.operation || '',
+        };
+        for (const f of PROCESS_NUMERIC_FIELDS) row[f] = st[f] ?? '';
+        row.atmosphere = st.atmosphere || '';
+        row.evidence_quote = st.evidence_quote || '';
+        row.evidence_page = st.evidence_page ?? '';
+        row.evidence_verified = st.evidence_verified === true;
+        row.notes = st.notes || '';
+        processSteps.push(row);
+      });
+      context.forEach((c, ci) => {
+        formulationContext.push({
+          batch_id: result.batchId,
+          sample_id: sid,
+          context_index: ci + 1,
+          property: c.property || 'other',
+          value_text: c.value_text || '',
+          value_numeric: c.value_numeric ?? '',
+          unit: c.unit || '',
+          basis: c.basis || '',
+          evidence_quote: c.evidence_quote || '',
+          evidence_page: c.evidence_page ?? '',
+          evidence_verified: c.evidence_verified === true,
+          notes: c.notes || '',
+        });
+      });
     });
-    let oi = 0;
     (doc.observations || []).forEach((o) => {
-      oi++;
+      const observationId = `O${String(++obsSeq).padStart(3, '0')}`;
+      const sampleId = docMap.get(o._sample) || '';
       observations.push({
         batch_id: result.batchId,
-        observation_id: `O-${short}-${di + 1}${String(oi).padStart(3, '0')}`,
-        sample_id: docMap.get(o._sample) || '',
+        observation_id: observationId,
+        sample_id: sampleId,
         sample_label: o.sample_label || '',
+        sample_label_original: o.sample_label_original || o.sample_label || '',
+        link_status: o._link_status || o.link_status || '',
         doi: doc.doi || '',
         source_id: doc.key || '',
         system: o._sample?.system || '',
@@ -961,17 +1206,32 @@ function assignIds(result) {
         extraction_model: doc.model || '',
         extracted_at: date,
       });
+      const condMeta = {
+        batchId: result.batchId, observationId, sampleId, sampleLabel: o.sample_label || '', doi: doc.doi || '',
+        property: o.property || '', testMethod: o.test_method || '', temperatureC: o.test_temperature_C ?? '',
+      };
+      if (o.probe_condition) probeConditions.push(probeConditionRow(condMeta, o.probe_condition));
+      // Unified 1-row-per-observation table; probe rows are a projection of the probe condition.
+      testConditions.push(testConditionRow(condMeta, o.probe_condition || o.test_condition || null));
     });
   });
   result.samples = samples;
   result.observations = observations;
+  result.probeConditions = probeConditions;
+  result.testConditions = testConditions;
+  result.components = components;
+  result.processSteps = processSteps;
+  result.formulationContext = formulationContext;
   return result;
 }
 
 function serializeDoc(doc) {
   const clone = { ...doc };
   clone.samples = (doc.samples || []).map(({ _order, _verify, ...rest }) => rest);
-  clone.observations = (doc.observations || []).map(({ _sample, _chunkPages, _unitConverted, _conversionNote, ...rest }) => rest);
+  clone.observations = (doc.observations || []).map(({ _sample, _chunkPages, _unitConverted, _conversionNote, _link_status, _raw_label, ...rest }) => ({
+    ...rest,
+    link_status: _link_status || rest.link_status || '',
+  }));
   delete clone.pages;
   return clone;
 }
@@ -1003,6 +1263,9 @@ function restoreCachedDoc(payload, info, docIndex) {
   doc.source = info.source || base.source || 'local_pdf';
   doc.file = info.file;
   doc.zoteroKey = info.zoteroKey || '';
+  // Provenance is tied to the extraction that produced the data, not to the run that reuses it.
+  // Cached payloads written from v0.6.1 onward carry their original version; older payloads have none.
+  doc.pluginVersion = base.pluginVersion || 'unknown';
   const samples = (Array.isArray(base.samples) ? base.samples : []).map((s) => ({ ...s }));
   const meta = Array.isArray(payload.samplesMeta) ? payload.samplesMeta : [];
   samples.forEach((s, i) => { if (meta[i] && meta[i]._verify !== undefined) s._verify = meta[i]._verify; });
@@ -1025,7 +1288,15 @@ function restoreCachedDoc(payload, info, docIndex) {
 function finalizeResult(result, batchDir, log) {
   assignIds(result);
   const out = { ...result, docs: result.docs.map((d) => serializeDoc(d)), files: [] };
-  const { files, counts } = writeBatchFiles(batchDir, out, log);
+  // Page text is kept in memory for this extraction and handed directly to the
+  // evidence ledger; it is deliberately not duplicated into result.json.
+  const pagesByDoc = new Map();
+  for (const d of result.docs || []) {
+    if (d.key && Array.isArray(d.pages) && d.pages.length) {
+      pagesByDoc.set(d.key, d.pages.map((p) => ({ page: p.page ?? p.num ?? null, text: p.text || '' })));
+    }
+  }
+  const { files, counts } = writeBatchFiles(batchDir, out, log, { pagesByDoc });
   out.files = files;
   out.counts = counts;
   out.finishedAt = fmtDate();
@@ -1036,6 +1307,11 @@ function finalizeResult(result, batchDir, log) {
 // ---------- public API ----------
 export async function runExtraction({ cfg, args = {}, log = makeLogger(), batchOverride = '' }) {
   const started = Date.now();
+  // Normalize once so the cache key, prompts, and output config all describe the same scope.
+  const enabledMetrics = normalizeEnabledMetrics(cfg.enabledMetrics);
+  const enabledFormulationAspects = normalizeEnabledFormulationAspects(cfg.enabledFormulationAspects);
+  cfg = { ...cfg, enabledMetrics, enabledFormulationAspects };
+  const enabledSet = new Set(enabledMetrics);
   const bid = batchOverride || batchId();
   const baseDir = args.outputDir ? path.resolve(args.outputDir) : path.resolve(cfg.outputDir);
   const batchDir = path.join(baseDir, bid);
@@ -1054,6 +1330,8 @@ export async function runExtraction({ cfg, args = {}, log = makeLogger(), batchO
     batchId: bid,
     batchDir,
     createdAt: fmtDate(),
+    pluginVersion: PLUGIN_VERSION,
+    buildMark: BUILD_MARK,
     status: 'running',
     type: 'independent_extraction_batch',
     note: '独立新批次表；不写回 Zotero / 金标准 / 现有库。机器抽取，请人工抽查 evidence_quote。',
@@ -1067,10 +1345,15 @@ export async function runExtraction({ cfg, args = {}, log = makeLogger(), batchO
       concurrency: cfg.concurrency,
       temperature: cfg.temperature,
       maxOutputTokens: cfg.maxOutputTokens,
+      enabledMetrics,
+      enabledFormulationAspects,
     },
     docs: [],
     samples: [],
     observations: [],
+    probeConditions: [],
+    testConditions: [],
+    components: [],
     deduped: 0,
     llm: { calls: 0, promptTokens: 0, completionTokens: 0, lastBackend: '' },
     errors: [],
@@ -1093,6 +1376,7 @@ export async function runExtraction({ cfg, args = {}, log = makeLogger(), batchO
     key: docKeyFor(info, i, info.doi || ''),
     title: info.title || path.basename(info.file),
     doi: info.doi || '',
+    pluginVersion: PLUGIN_VERSION,
     year: info.year ?? null,
     source: info.source || 'local_pdf',
     file: info.file,
@@ -1151,6 +1435,14 @@ export async function runExtraction({ cfg, args = {}, log = makeLogger(), batchO
   });
 
   result.llm = { ...llm.state };
+  // Defense-in-depth: no disabled metric may survive into result.json / CSV / Excel / SQLite even
+  // if a future code path forgets to pass the scope down to its normalizer.
+  for (const d of result.docs) {
+    if (d && Array.isArray(d.observations)) d.observations = d.observations.filter((o) => metricEnabled(o.property, enabledSet));
+    if (d && Array.isArray(d.samples)) {
+      for (const sample of d.samples) applyFormulationScope(sample, enabledFormulationAspects);
+    }
+  }
   result.cache = { enabled: useCache, hits: cacheHits, misses: docsFound.length - cacheHits, saved: cacheSaved };
   result.errors = result.docs.filter((d) => d.status === 'failed').map((d) => `${d.title}: ${d.error || (d.errors || []).join('; ')}`);
   const { result: finalResult, files, counts } = finalizeResult(result, batchDir, progress.log);
@@ -1163,9 +1455,9 @@ export async function runExtraction({ cfg, args = {}, log = makeLogger(), batchO
     stage: 'finished',
     done: docsFound.length,
     total: docsFound.length,
-    message: `完成：${counts.samples} 样品 / ${counts.observations} 观测；输出 ${batchDir}${cacheHits ? `（缓存命中 ${cacheHits}/${docsFound.length} 篇）` : ''}`,
+    message: `完成：${counts.samples} 样品 / ${counts.observations} 观测 / ${counts.probeConditions} 条探针条件；输出 ${batchDir}${cacheHits ? `（缓存命中 ${cacheHits}/${docsFound.length} 篇）` : ''}`,
     resultFile: path.join(batchDir, BATCH_FILES.json),
   });
-  progress.log(`批次 ${bid} 完成：${counts.samples} 样品 / ${counts.observations} 观测，输出目录 ${batchDir}`);
+  progress.log(`批次 ${bid} 完成：${counts.samples} 样品 / ${counts.observations} 观测 / ${counts.probeConditions} 条探针条件，输出目录 ${batchDir}`);
   return { ...finalResult, summary: { batchId: bid, batchDir, files, counts } };
 }
