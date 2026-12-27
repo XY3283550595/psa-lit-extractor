@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "PSA literature data extractor",
+    "description": "Extracts pressure-sensitive adhesive formulations, processes and numeric property observations from PDF papers into independent batch tables (CSV/Excel/JSON/SQLite), with source evidence and backtesting against a gold-standard library."
+  }
+}
