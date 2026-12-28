@@ -14,6 +14,8 @@ const ITEM_META = {
   probe_tack: { label: '探针初粘 · 峰值应力', hint: 'probe tack stress（应力/压强）', unit: 'Pa' },
   probe_tack_N: { label: '探针初粘 · 峰值力', hint: 'probe tack force（力值）', unit: 'N' },
   loop_tack: { label: '环形初粘', hint: 'loop tack', unit: 'N/25mm' },
+  rolling_ball_tack: { label: '滚球初粘 · 滚动距离', hint: 'rolling ball tack distance（越小初粘越好）', unit: 'mm' },
+  rolling_ball_number: { label: '滚球初粘 · 最大球号', hint: 'rolling ball tack maximum ball number（有序等级）', unit: '号' },
   peel_180: { label: '180° 剥离强度', hint: '180° peel strength', unit: 'N/mm' },
   peel_90: { label: '90° 剥离强度', hint: '90° peel strength', unit: 'N/mm' },
   holding_time: { label: '持粘失效时间', hint: 'static shear failure time', unit: 'min' },

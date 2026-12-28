@@ -1,7 +1,7 @@
 // Unified, test-type-specific structured test conditions ("test_conditions").
 //
 // One wide row per observation. Column names are the controlled vocabulary: the test family
-// (peel / loop_tack / static_shear / probe_tack) is encoded by test_type and every physical
+// (peel / loop_tack / rolling_ball / static_shear / probe_tack) is encoded by test_type and every physical
 // quantity carries its canonical unit in the column suffix. Probe-tack columns are a projection
 // of src/probe.js so that existing probe_conditions.csv consumers keep working unchanged.
 import { cleanText, roundSig, verifyEvidence } from './util.js';
@@ -10,7 +10,7 @@ import {
   DIAMETER_MM, FORCE_N, TIME_S, SPEED_MM_S, normalizeProbeCondition,
 } from './probe.js';
 
-export const TEST_TYPES = ['probe_tack', 'loop_tack', 'peel', 'static_shear'];
+export const TEST_TYPES = ['probe_tack', 'loop_tack', 'rolling_ball', 'peel', 'static_shear'];
 
 export const TEST_CONDITION_COLUMNS = [
   'batch_id', 'observation_id', 'sample_id', 'sample_label', 'doi', 'property',
@@ -20,6 +20,9 @@ export const TEST_CONDITION_COLUMNS = [
   // loop tack
   'loop_tack_specimen_width_mm', 'loop_tack_contact_area_mm2',
   'loop_tack_contact_time_s', 'loop_tack_separation_speed_mm_s',
+  // rolling ball tack (distance or maximum ball grade)
+  'rolling_ball_diameter_mm', 'rolling_ball_mass_g', 'rolling_ball_incline_angle_deg',
+  'rolling_ball_runup_distance_mm',
   // static shear (holding time / holding displacement)
   'static_shear_load_N', 'static_shear_load_source',
   'lap_joint_width_mm', 'lap_joint_length_mm', 'lap_joint_area_mm2', 'lap_joint_area_source',
@@ -36,6 +39,8 @@ const COMMON_NUMERIC = [
   'test_temperature_C', 'relative_humidity_pct', 'peel_angle_deg', 'peel_speed_mm_s',
   'peel_dwell_time_s', 'peel_specimen_width_mm', 'loop_tack_specimen_width_mm',
   'loop_tack_contact_area_mm2', 'loop_tack_contact_time_s', 'loop_tack_separation_speed_mm_s',
+  'rolling_ball_diameter_mm', 'rolling_ball_mass_g', 'rolling_ball_incline_angle_deg',
+  'rolling_ball_runup_distance_mm',
   'static_shear_load_N', 'lap_joint_width_mm', 'lap_joint_length_mm', 'lap_joint_area_mm2',
   'static_shear_dwell_time_s', 'static_shear_test_duration_s',
   'probe_diameter_mm', 'probe_area_mm2', 'contact_force_N', 'contact_pressure_kPa',
@@ -54,11 +59,21 @@ const PERCENT = {
   '%': 1, pct: 1, percent: 1, percentage: 1, '%rh': 1, 'rh%': 1, rhpct: 1, relativehumidity: 1,
 };
 const MASS_UNITS = new Set(['kg', 'g', 'mg', 'kilogram', 'kilograms', 'gram', 'grams', 'milligram', 'milligrams']);
+// Factors multiply the reported value to obtain the canonical unit.
+const MASS_G = {
+  kg: 1000, g: 1, gm: 1, mg: 0.001, ug: 1e-6, ng: 1e-9, lb: 453.59237, lbs: 453.59237,
+  pound: 453.59237, pounds: 453.59237, oz: 28.349523125, grain: 0.06479891,
+};
+const ANGLE_DEG = {
+  '°': 1, deg: 1, degree: 1, degrees: 1, 度: 1, 角度: 1, rad: 180 / Math.PI, radian: 180 / Math.PI,
+  radians: 180 / Math.PI, 弧度: 180 / Math.PI,
+};
 
 export function testTypeForProperty(property) {
   const p = String(property || '');
   if (p === 'probe_tack' || p === 'probe_tack_N') return 'probe_tack';
   if (p === 'loop_tack') return 'loop_tack';
+  if (p === 'rolling_ball_tack' || p === 'rolling_ball_number' || p === 'tack_ball') return 'rolling_ball';
   if (p === 'peel_180' || p === 'peel_90') return 'peel';
   if (p === 'holding_time' || p === 'holding_displacement') return 'static_shear';
   return '';
@@ -126,6 +141,8 @@ export function normalizeTestCondition(raw, opts = {}) {
     peel_angle_deg: null, peel_speed_mm_s: null, peel_dwell_time_s: null, peel_specimen_width_mm: null,
     loop_tack_specimen_width_mm: null, loop_tack_contact_area_mm2: null,
     loop_tack_contact_time_s: null, loop_tack_separation_speed_mm_s: null,
+    rolling_ball_diameter_mm: null, rolling_ball_mass_g: null,
+    rolling_ball_incline_angle_deg: null, rolling_ball_runup_distance_mm: null,
     static_shear_load_N: null, static_shear_load_source: '',
     lap_joint_width_mm: null, lap_joint_length_mm: null, lap_joint_area_mm2: null, lap_joint_area_source: '',
     static_shear_dwell_time_s: null, static_shear_test_duration_s: null,
@@ -169,6 +186,28 @@ export function normalizeTestCondition(raw, opts = {}) {
       ['loop_tack_separation_speed_unit', 'loop_separation_speed_unit', 'loop_tack_speed_unit', 'loop_tack_separation_speed_unit_original'],
       ['loop_tack_separation_speed_mm_s', 'mm/s'], SPEED_MM_S, 'loop_tack_separation_speed', notes, { nonNegative: true });
     familyHasValue = [out.loop_tack_specimen_width_mm, out.loop_tack_contact_area_mm2, out.loop_tack_contact_time_s, out.loop_tack_separation_speed_mm_s].some((x) => x !== null);
+  } else if (type === 'rolling_ball') {
+    out.rolling_ball_diameter_mm = readConditionQuantity(raw,
+      ['rolling_ball_diameter_value', 'rolling_ball_ball_diameter_value', 'rolling_ball_size_value', 'rolling_ball_diameter'],
+      ['rolling_ball_diameter_unit', 'rolling_ball_ball_diameter_unit', 'rolling_ball_size_unit', 'rolling_ball_diameter_unit_original'],
+      ['rolling_ball_diameter_mm', 'mm'], DIAMETER_MM, 'rolling_ball_diameter', notes, { positive: true });
+    out.rolling_ball_mass_g = readConditionQuantity(raw,
+      ['rolling_ball_mass_value', 'rolling_ball_ball_mass_value', 'rolling_ball_weight_value', 'rolling_ball_mass'],
+      ['rolling_ball_mass_unit', 'rolling_ball_ball_mass_unit', 'rolling_ball_weight_unit', 'rolling_ball_mass_unit_original'],
+      ['rolling_ball_mass_g', 'g'], MASS_G, 'rolling_ball_mass', notes, { positive: true });
+    out.rolling_ball_incline_angle_deg = readConditionQuantity(raw,
+      ['rolling_ball_incline_angle_value', 'rolling_ball_angle_value', 'rolling_ball_inclination_value', 'rolling_ball_incline_angle'],
+      ['rolling_ball_incline_angle_unit', 'rolling_ball_angle_unit', 'rolling_ball_inclination_unit', 'rolling_ball_incline_angle_unit_original'],
+      ['rolling_ball_incline_angle_deg', '°'], ANGLE_DEG, 'rolling_ball_incline_angle', notes, { positive: true });
+    if (out.rolling_ball_incline_angle_deg !== null && out.rolling_ball_incline_angle_deg > 90) {
+      notes.push(`rolling_ball_incline_angle ${out.rolling_ball_incline_angle_deg}° outside (0, 90]; ignored`);
+      out.rolling_ball_incline_angle_deg = null;
+    }
+    out.rolling_ball_runup_distance_mm = readConditionQuantity(raw,
+      ['rolling_ball_runup_distance_value', 'rolling_ball_run_up_distance_value', 'rolling_ball_release_distance_value', 'rolling_ball_runup_distance'],
+      ['rolling_ball_runup_distance_unit', 'rolling_ball_run_up_distance_unit', 'rolling_ball_release_distance_unit', 'rolling_ball_runup_distance_unit_original'],
+      ['rolling_ball_runup_distance_mm', 'mm'], DIAMETER_MM, 'rolling_ball_runup_distance', notes, { positive: true });
+    familyHasValue = [out.rolling_ball_diameter_mm, out.rolling_ball_mass_g, out.rolling_ball_incline_angle_deg, out.rolling_ball_runup_distance_mm].some((x) => x !== null);
   } else if (type === 'static_shear') {
     out.static_shear_load_N = readConditionQuantity(raw,
       ['static_shear_load_value', 'shear_load_value', 'static_load_value', 'static_shear_load'],
@@ -256,6 +295,7 @@ export function verifyTestConditionEvidence(cond, pages = [], fallbackPage = nul
 const KEY_FIELDS = [
   'test_temperature_C', 'relative_humidity_pct', 'peel_angle_deg', 'peel_speed_mm_s', 'peel_dwell_time_s', 'peel_specimen_width_mm',
   'loop_tack_specimen_width_mm', 'loop_tack_contact_area_mm2', 'loop_tack_contact_time_s', 'loop_tack_separation_speed_mm_s',
+  'rolling_ball_diameter_mm', 'rolling_ball_mass_g', 'rolling_ball_incline_angle_deg', 'rolling_ball_runup_distance_mm',
   'static_shear_load_N', 'lap_joint_width_mm', 'lap_joint_length_mm', 'lap_joint_area_mm2',
   'static_shear_dwell_time_s', 'static_shear_test_duration_s',
   'probe_material', 'probe_shape', 'probe_diameter_mm', 'probe_area_mm2', 'contact_force_N', 'contact_pressure_kPa',
@@ -306,6 +346,7 @@ export function testConditionRow(meta, cond) {
   for (const k of [
     'relative_humidity_pct', 'peel_angle_deg', 'peel_speed_mm_s', 'peel_dwell_time_s', 'peel_specimen_width_mm',
     'loop_tack_specimen_width_mm', 'loop_tack_contact_area_mm2', 'loop_tack_contact_time_s', 'loop_tack_separation_speed_mm_s',
+    'rolling_ball_diameter_mm', 'rolling_ball_mass_g', 'rolling_ball_incline_angle_deg', 'rolling_ball_runup_distance_mm',
     'static_shear_load_N', 'static_shear_load_source', 'lap_joint_width_mm', 'lap_joint_length_mm', 'lap_joint_area_mm2',
     'lap_joint_area_source', 'static_shear_dwell_time_s', 'static_shear_test_duration_s',
   ]) {

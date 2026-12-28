@@ -39,7 +39,7 @@ function csvRows(file) {
 test('plugin version is sourced from package.json', () => {
   assert.equal(PLUGIN_VERSION, pkg.version);
   assert.match(PLUGIN_VERSION, /^\d+\.\d+\.\d+/);
-  assert.equal(BUILD_MARK, 'evidence-audit-v1');
+  assert.equal(BUILD_MARK, 'rolling-ball-v1');
   assert.equal(DOC_COLUMNS.at(-1), 'plugin_version');
 });
 

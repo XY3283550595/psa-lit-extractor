@@ -66,11 +66,14 @@ function fixture({ editorError = null, noEditor = false, initial = ALL_METRICS, 
   return { state, entry, edits, getCfg, handler: createMetricsHandler({ ctx, getCfg }) };
 }
 
-test('metrics catalog exposes the 7 selectable core metrics in three groups and validates saving', () => {
-  assert.equal(ALL_METRICS.length, 7);
+test('metrics catalog exposes the 9 selectable core metrics in three groups and validates saving', () => {
+  assert.equal(ALL_METRICS.length, 9);
   assert.deepEqual(METRIC_GROUPS.map((g) => g.label), ['初粘力', '粘接力', '内聚力']);
   assert.deepEqual(METRIC_GROUPS.flatMap((g) => g.items.map((i) => i.name)).sort(), [...ALL_METRICS].sort());
-  assert.deepEqual(METRIC_GROUPS.map((g) => g.items.length), [3, 2, 2]);
+  assert.deepEqual(METRIC_GROUPS.map((g) => g.items.length), [5, 2, 2]);
+  assert.deepEqual(METRIC_GROUPS.find((g) => g.key === 'tack').items.map((i) => i.name), [
+    'loop_tack', 'probe_tack', 'probe_tack_N', 'rolling_ball_tack', 'rolling_ball_number',
+  ]);
   const canonical = (...names) => ALL_METRICS.filter((n) => names.includes(n));
   const payload = metricsPayload(['peel_180', 'loop_tack', 'peel_180']);
   assert.deepEqual(payload.enabled, canonical('loop_tack', 'peel_180'));
@@ -194,7 +197,7 @@ test('client bundle registers a React card on plugins.bundle.config for this pac
   assert.ok(pkg.files.includes('client.js'));
   assert.deepEqual(pkg.dsh.client, { inject: [], platform: 'web', immediately: true });
   assert.equal(PLUGIN_VERSION, pkg.version);
-  assert.equal(BUILD_MARK, 'evidence-audit-v1');
+  assert.equal(BUILD_MARK, 'rolling-ball-v1');
   let captured = null;
   const window = { __ModuleLoader__: { load(def) { captured = def; } } };
   vm.runInNewContext(fs.readFileSync(path.join(pluginRoot, 'client.js'), 'utf8'), { window, console });

@@ -75,11 +75,13 @@ export function isNonPhysical(gold) {
   return Number.isFinite(v) && v < 0 && NEGATIVE_IMPOSSIBLE.has(fam);
 }
 
-// tack_N_m / probe tack are width-normalized probe tack; loop_tack* is a different test.
+// tack_N_m / probe tack are width-normalized probe tack; loop_tack*, rolling-ball distance and
+// rolling-ball grade are three different tack readouts and must not cross-match one another.
 export function tackTestClass(prop) {
   const p = canonicalProperty(prop || '') || String(prop || '');
   if (/^loop_tack/.test(p)) return 'loop';
-  if (/^tack_ball/.test(p)) return 'ball';
+  if (/^(tack_ball|rolling_ball_number)$/.test(p)) return 'ball';
+  if (/^rolling_ball_tack/.test(p)) return 'rolling_distance';
   if (/^tack_N_m$/.test(p) || /^probe_tack/.test(p)) return 'probe_width';
   if (/^tack_N$/.test(p)) return 'probe_force';
   return p;

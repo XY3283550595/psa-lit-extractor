@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { readPdfPages, guessDoi, guessYear } from './pdf.js';
 import { readZoteroItems, listPdfs } from './zotero.js';
-import { activeProperty, standardizeValue, PROPERTY_MAP, propertyFamily, normalizeUnitString, inferDimension } from './ontology.js';
+import { activeProperty, parseRollingBallGrade, standardizeValue, PROPERTY_MAP, propertyFamily, normalizeUnitString, inferDimension } from './ontology.js';
 import {
   cleanText, parseJsonLoose, verifyEvidence, roundSig, normLabel, batchId, fmtDate,
   makeLogger, mapLimit, safeFileName, resolveSpecimenWidth, loopTackWidthClues,
@@ -483,13 +483,24 @@ export function normObservation(raw, chunk, doc, enabled = null) {
   const propRaw = asStr(raw.property ?? raw.property_name, 80);
   if (!propRaw) return null;
   const label = asStr(raw.sample_label ?? raw.sample, 80).trim();
-  const valOrig = parseNum(raw.value_original ?? raw.value);
-  if (valOrig === null) return null;
   // Only the active core-performance ontology is emitted by new extractions; legacy/out-of-scope
   // properties returned by the model are dropped. Common legacy names for in-scope metrics are
   // coerced to their active property and standardized to the unified unit.
   const prop = activeProperty(propRaw);
   if (!prop) return null;
+  const rawValue = raw.value_original ?? raw.value;
+  let valOrig;
+  if (prop === 'rolling_ball_number' && typeof rawValue === 'string' && rawValue.trim() !== '' && !Number.isFinite(Number(rawValue.trim()))) {
+    // A labelled grade ("No. 8", "8号") is ordinal, not a length prefix. Parse it as a whole
+    // string so malformed values such as "12.7 mm" cannot be salvaged as the number 12.7.
+    valOrig = parseRollingBallGrade(rawValue);
+  } else {
+    valOrig = parseNum(rawValue);
+    // Numeric-looking strings without a unit label still take this path; textual grade labels
+    // that parseNum cannot read are handled here as a fallback.
+    if (valOrig === null && prop === 'rolling_ball_number') valOrig = parseRollingBallGrade(rawValue);
+  }
+  if (valOrig === null) return null;
   // User-selected extraction scope: disabled metrics are dropped even if the model ignored the
   // restricted prompt. Direct callers that omit `enabled` keep the historical full-scope default.
   if (!metricEnabled(prop, enabled)) return null;
@@ -1082,6 +1093,10 @@ export function assignIds(result) {
       const isAuto = (s.sample_role || 'formulation') === 'auto_created';
       const sid = isAuto ? `U${String(++autoSeq).padStart(3, '0')}` : `F${String(++formulationSeq).padStart(3, '0')}`;
       docMap.set(s, sid);
+      // Keep the raw per-document records in sync with the normalized batch tables: the
+      // serialized result.json and the cross-batch ML dataset link observations and conditions
+      // through these batch-local IDs.
+      s.sample_id = sid;
       const comps = Array.isArray(s.components) ? s.components : [];
       const aliasList = Array.isArray(s.aliases) ? s.aliases : [];
       const steps = Array.isArray(s.process_steps) ? s.process_steps : [];
@@ -1171,6 +1186,8 @@ export function assignIds(result) {
     (doc.observations || []).forEach((o) => {
       const observationId = `O${String(++obsSeq).padStart(3, '0')}`;
       const sampleId = docMap.get(o._sample) || '';
+      o.observation_id = observationId;
+      o.sample_id = sampleId;
       observations.push({
         batch_id: result.batchId,
         observation_id: observationId,

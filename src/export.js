@@ -212,7 +212,14 @@ function writeSqlite(file, batch, samples, observations, documents, probeConditi
       for (const row of observations) insert('observations', OBSERVATION_COLUMNS, row);
       for (const row of documents) insert('documents', DOC_COLUMNS, row);
       for (const row of probeConditions) insert('probe_conditions', PROBE_CONDITION_COLUMNS, row);
-      for (const row of testConditions) insert('test_conditions', TEST_CONDITION_COLUMNS, row);
+      // testConditionRow uses '' for unreported cells so CSV stays blank; SQLite REAL columns
+      // should hold NULL for unreported numeric covariates rather than a text empty string.
+      const tcRows = testConditions.map((row) => {
+        const out = { ...row };
+        for (const c of TEST_CONDITION_NUMERIC_COLUMNS) if (out[c] === '') out[c] = null;
+        return out;
+      });
+      for (const row of tcRows) insert('test_conditions', TEST_CONDITION_COLUMNS, row);
       for (const row of components) insert('components', COMPONENT_COLUMNS, row);
       for (const row of processSteps) insert('process_steps', PROCESS_STEP_COLUMNS, row);
       for (const row of formulationContext) insert('formulation_context', FORMULATION_CONTEXT_COLUMNS, row);
@@ -319,10 +326,10 @@ export function buildMarkdownReport(result) {
   lines.push('- `is_estimated=true` 表示该数值是论文自己的模型预测/理论计算，并非实验测量值；回测时应单独统计。');
   lines.push('- 表头未标单位、或表题缺失时，模型按测试宽度/方法推断并在 `notes` 写明依据；无法推断时 `value_standard` 留空，不猜测。');
   lines.push('- 图片型扫描件（无文字层）v1 不处理，会在文献清单中标为 skipped；中文文献、专利文本可尝试抽取但尚未纳入验证。');
-  lines.push('- `probe_conditions` 是仅针对探针初粘观测（`probe_tack` / `probe_tack_N`）的测试条件协变量子表，按 `observation_id` 与观测一对一关联；未报告的条件留空，不填补默认值。它不参与回测匹配，也不改变 `value_standard`（探针初粘峰值）。');
+  lines.push('- `probe_conditions` 是仅针对探针初粘观测（`probe_tack` / `probe_tack_N`）的测试条件协变量子表，按 `observation_id` 与观测一对一关联；未报告的条件留空，不填补默认值。它不参与回测匹配，也不改变 `value_standard`（探针初粘峰值）。滚球初粘 v0.10.0：滚动距离 `rolling_ball_tack` 统一为 mm（越小初粘越好，保留原方向，不取倒数）；最大球号 `rolling_ball_number` 保留正球号数值，`unit_standard=dimensionless` 表示有序等级，不把钢球直径/质量或斜面助跑距离当作球号或滚动距离。两类滚球结果按 `test_condition` 记录钢球直径、质量、斜面倾角和助跑距离。');
   lines.push('- 仅当 `probe_shape=flat_cylindrical` 且探针直径已知时，才按平头圆柱名义面积 A=πd²/4 由接触力/接触压力推导另一个量；`contact_force_source` 或 `contact_pressure_source=derived_flat_probe` 即程序派生。球形/环形/未知形状不派生，也不由未知面积把 `probe_tack_N` 换算成 `probe_tack`。');
   lines.push('- `probe_condition_verified` 仅表示条件证据 `probe_condition_quote` 能否在该文档某页文本中逐字/高置信匹配；未通过时仍需人工核对。不同测试条件（如不同探针直径、接触时间、分离速度）应作为不同条件组分析，不能直接合并。');
-  lines.push('- `test_conditions` 是按测试类型组织的统一条件长表（test_type：probe_tack / loop_tack / peel / static_shear），与 `observations.observation_id` 一对一。探针初粘的条件从 `probe_conditions` 投影，仍保留该原子表；环形初粘、剥离、持粘记录各自的实验条件与 `condition_evidence_verified`。未报告留空，不填默认值；条件不改变主观测值。');
+  lines.push('- `test_conditions` 是按测试类型组织的统一条件长表（test_type：probe_tack / loop_tack / rolling_ball / peel / static_shear），与 `observations.observation_id` 一对一。探针初粘的条件从 `probe_conditions` 投影，仍保留该原子表；环形初粘、滚球初粘、剥离、持粘记录各自的实验条件与 `condition_evidence_verified`。未报告留空，不填默认值；条件不改变主观测值。');
   lines.push('- 通用条件单位已程序化换算：温度 °C、湿度 %、角度 °、速度 mm/s、时间 s、尺寸 mm / mm²、静态持粘载荷 N。原文以质量表示的持黏载荷会标记 `static_shear_load_source=reported_mass_as_load`；搭接面积优先原文值，缺失时仅由搭接宽×长派生并标记 `lap_joint_area_source=derived_width_x_length`。这些条件是解释协变量，不是性能主值。');
   lines.push('- 样品编号简化为批次内短号：`F001、F002…` 是由配方抽取建立的样品，`U001、U002…` 是配方未列出、仅由性能观测标签自动补建的样品；编号不携带日期或批次，跨批次可能重复，必须与 `batch_id` 联合使用。');
   lines.push('- `samples.components_json` 与 `components.csv` 保存结构化配方组分（name、role、amount_value、amount_text、unit、basis、note）；`component_count` 为组分数。`amount_value` 仅在原文为单一明确数值时填写，范围/比例/未报告保持空值并保留 `amount_text`，不做归一化或补 100%。');
@@ -428,7 +435,7 @@ export function writeBatchFiles(batchDir, result, log = makeLogger(), opts = {})
     ['说明', '未标单位且无法推断时 value_standard 留空；本批数据为机器抽取，发表或对外使用前请人工抽查 evidence_quote。'],
     ['探针测试条件', 'probe_conditions 子表按 observation_id 与探针初粘观测（probe_tack / probe_tack_N）一对一关联；缺值留空，不填默认值；contact_pressure 是加载条件，不是初粘峰值。'],
     ['探针条件派生', '仅平头圆柱且直径已知：A=πd²/4；标记 derived_flat_probe 的 contact_force_N 或 contact_pressure_kPa 为程序按名义面积派生；球形/未知形状不派生。probe_condition_verified 仅表示条件证据文本是否在该文档中匹配。'],
-    ['通用测试条件', 'test_conditions.csv / 测试条件 sheet / SQLite test_conditions 表与 observations.observation_id 一对一；按 test_type（probe_tack / loop_tack / peel / static_shear）组织专有名词列。探针初粘条件自 probe_conditions 投影并保留原表；其余类型记录各自条件，不改变主观测值。'],
+    ['通用测试条件', 'test_conditions.csv / 测试条件 sheet / SQLite test_conditions 表与 observations.observation_id 一对一；按 test_type（probe_tack / loop_tack / rolling_ball / peel / static_shear）组织专有名词列。探针初粘条件自 probe_conditions 投影并保留原表；其余类型记录各自条件，不改变主观测值。'],
     ['通用条件单位与派生', '温度°C、湿度%、速度mm/s、时间s、尺寸mm/mm²、载荷N；质量表示的持粘载荷标记 reported_mass_as_load；搭接面积优先原文值，缺失时仅由宽×长派生并标记 derived_width_x_length。未报告留空，不填默认值。condition_evidence_verified 仅表示条件证据能否在该文档匹配。'],
     ['配方组分', 'components.csv / 配方组分 sheet / SQLite components 表为长表，一行一个组分；amount_value 仅在单一明确数值时填写，amount_text 保留原文表达式；不做归一化或补 100%。'],
     ['工艺步骤', 'process_steps.csv / 工艺步骤 sheet / SQLite process_steps 表：一行一步，按样品 step_index 排序；step_type 受控；数值列单位固定为 °C、s、°C/min、kPa、%、mJ/cm²、nm、m/min、µm，仅原文明确报告时填写并换算，否则留空；未报告≠0。evidence_quote/evidence_page 为逐字证据与核验页码，evidence_verified 仅表示能否在文本层匹配。'],

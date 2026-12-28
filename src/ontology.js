@@ -166,7 +166,9 @@ export function inferDimension(unit) {
 export const ALL_PROPERTIES = [
   // ---- peel ----
   // Active extraction scope (focus: true) — 2026-12-24 reconfiguration:
-  //   初粘力: probe_tack / probe_tack_N, loop_tack (N/25mm)
+  //   初粘力: probe_tack / probe_tack_N, loop_tack (N/25mm),
+  //           rolling_ball_tack (rolling distance, mm; smaller = higher tack),
+  //           rolling_ball_number (maximum ball grade; dimensionless ordinal label)
   //   粘接力: peel_180 / peel_90 (N/mm)
   //   内聚力: holding_time (min), holding_displacement (mm)
   // Legacy definitions below are kept in PROPERTY_MAP for normalizing old batches and
@@ -193,6 +195,8 @@ export const ALL_PROPERTIES = [
   { name: 'probe_tack', unit: 'Pa', dim: 'pressure', focus: true, desc: '探针初粘峰值应力（Pa；原文常以 kPa 报告，kPa ×1000 → Pa）' },
   { name: 'probe_tack_N', unit: 'N', dim: 'force', focus: true, desc: '探针初粘峰值力（N，原文以力报告时）' },
   { name: 'tack_ball', unit: 'dimensionless', dim: 'dimensionless', desc: '滚球初粘（球号）' },
+  { name: 'rolling_ball_tack', unit: 'mm', dim: 'displacement', focus: true, desc: '滚球初粘滚动距离（统一 mm；球在胶面停止前滚过的距离，数值越小初粘越好；不是球号、钢球直径或持粘位移）' },
+  { name: 'rolling_ball_number', unit: 'dimensionless', dim: 'dimensionless', focus: true, desc: '滚球初粘最大球号（有序等级；value_standard 为球号数值、unit_standard 为 dimensionless；不是钢球直径）' },
   { name: 'loop_tack_stress', unit: 'Pa', dim: 'pressure', desc: '环形初粘应力（Pa；原文常以 kPa 或 N/m² 报告）' },
   // ---- shear / holding ----
   { name: 'shear_h', unit: 'h', dim: 'time', desc: '持粘/剪切失效时间（h）' },
@@ -280,6 +284,7 @@ export const FOCUS_ALIASES = {
   shear_20C_h: 'holding_time',
   shear_20c_h: 'holding_time',
   static_shear: 'holding_time',
+  tack_ball: 'rolling_ball_number',
 };
 
 // Map any raw/legacy property name to an active (focus) property name; '' if out of scope.
@@ -310,6 +315,11 @@ export const PROPERTY_ALIASES = {
   loop_tack_n_25mm: 'loop_tack', 'loop_tack_n/25mm': 'loop_tack',
   probe_tack_peak_force: 'probe_tack', probe_tack_peak: 'probe_tack',
   probe_tack_force: 'probe_tack_N', probe_tack_peak_force_n: 'probe_tack_N', probe_tack_peak_load: 'probe_tack_N',
+  rolling_ball_distance: 'rolling_ball_tack', rolling_ball_tack_distance: 'rolling_ball_tack',
+  rolling_tack: 'rolling_ball_tack', ball_tack_distance: 'rolling_ball_tack',
+  rolling_ball: 'rolling_ball_tack', rolling_ball_grade: 'rolling_ball_number',
+  rolling_ball_tack_number: 'rolling_ball_number', ball_number: 'rolling_ball_number',
+  tack_ball_number: 'rolling_ball_number', max_ball_number: 'rolling_ball_number',
   peel_180_strength: 'peel_180', peel_90_strength: 'peel_90', peel_strength_180: 'peel_180', peel_strength_90: 'peel_90',
   peel_adhesion_180: 'peel_180', peel_adhesion_90: 'peel_90',
   cohesion_failure_time: 'holding_time', holding_failure_time: 'holding_time', shear_failure_time: 'holding_time',
@@ -381,12 +391,36 @@ export function parseForcePerWidthToNm(value, unitOriginal) {
   return (v * scale * fn / (widthFactor * wm)) * 1000; // N/mm * 1000 = N/m
 }
 
+// Parse an explicitly labelled rolling-ball grade ("8号", "No. 8", "#8").
+// Returns a positive finite number or null; bare numeric strings are handled by Number() only.
+export function parseRollingBallGrade(value) {
+  if (typeof value !== 'string') return null;
+  const m = value.normalize('NFKC').trim().match(/^(?:(?:no\.?|number|ball|max(?:imum)?\.?|ball\s+tack|tack\s+ball)(?:\s+(?:ball|size|grade|number|no\.?))?\s*){0,2}#?\s*(\d+(?:\.\d+)?)\s*(?:号(?:球)?|#|no\.?)?$/i);
+  if (!m) return null;
+  const n = Number(m[1]);
+  return Number.isFinite(n) && n > 0 ? n : null;
+}
+
 // Normalize (value_original, unit_original) to a canonical standard value/unit.
 // Returns { value, unit, converted, note }.
 export function standardizeValue(propName, valueOriginal, unitOriginal, modelStandard, modelStandardUnit, opts = {}) {
   const prop = PROPERTY_MAP.get(canonicalProperty(propName));
-  const v = Number(valueOriginal);
   const mStd = (modelStandard === null || modelStandard === undefined || modelStandard === '') ? NaN : Number(modelStandard);
+  let v = Number(valueOriginal);
+  // Rolling-ball tack reports the largest ball grade that stays on the adhesive. This is an
+  // ordinal grade label ("8号", "No. 8", "#8"), not a length or a continuous physical quantity.
+  if (prop?.name === 'rolling_ball_number') {
+    if (!Number.isFinite(v) && typeof valueOriginal === 'string') {
+      const parsed = parseRollingBallGrade(valueOriginal);
+      if (parsed !== null) v = parsed;
+    }
+    const u = normalizeUnitString(unitOriginal).replace(/[.\s]/g, '');
+    const gradeUnits = new Set(['', '-', 'dimensionless', 'au', '1', 'ratio', 'none', 'unitless', '号', '号球', '球号', '钢球号', '球号等级', '级', '等级', 'ball', 'ballno', 'ballnumber', 'ballgrade', 'grade', 'no', 'number', '#']);
+    if (gradeUnits.has(u) && Number.isFinite(v) && v > 0) {
+      return { value: Number(v.toPrecision(6)), unit: 'dimensionless', converted: true, note: '' };
+    }
+    return { value: null, unit: 'dimensionless', converted: false, note: `rolling_ball_number requires a positive reported ball grade with a grade label (got "${valueOriginal}" ${unitOriginal || ''})` };
+  }
   if (!prop || !Number.isFinite(v)) {
     return {
       value: Number.isFinite(mStd) ? mStd : null,
@@ -473,6 +507,9 @@ export function standardizeValue(propName, valueOriginal, unitOriginal, modelSta
   if (conv) {
     let std = Number(conv.value.toPrecision(6));
     let note = '';
+    if (prop.name === 'rolling_ball_tack' && std < 0) {
+      return { value: null, unit: prop.unit, converted: false, note: `rolling_ball_tack must be a non-negative rolling distance; got ${v} ${unitOriginal || ''}` };
+    }
     if (Number.isFinite(mStd) && normalizeUnitString(modelStandardUnit) === normalizeUnitString(prop.unit)) {
       // compare deterministic conversion with model's own standard value
       const diff = Math.abs(std - mStd);
@@ -498,7 +535,7 @@ export function standardizeValue(propName, valueOriginal, unitOriginal, modelSta
 // ---------- backtest matching ----------
 const FAMILIES = [
   [/^peel/, 'peel'],
-  [/^(loop_tack|tack|probe_tack)/, 'tack'],
+  [/^(loop_tack|tack|probe_tack|rolling_ball)/, 'tack'],
   [/^holding_displacement/, 'shear_displacement'],
   [/^(shear(?!_strength)|static_shear|holding_time)/, 'shear_time'],
   [/^(saft|temp_resistance)/, 'thermal_resistance'],
@@ -583,7 +620,11 @@ export function matchCompatible(gold, ours) {
   // Only when BOTH sides are loop tack: a bare-force probe-tack gold row must not become
   // comparable to a width-normalized loop-tack observation just because both mention force.
   const loopTackBasis = gFam === 'tack' && gProp === 'loop_tack' && oProp === 'loop_tack';
+  // Legacy gold `tack_ball` and the new `rolling_ball_number` both denote the same ordinal
+  // ball-grade readout; allow their label/bare unit spellings to compare but never a distance.
+  const ballNumberBasis = gFam === 'tack' && ['tack_ball', 'rolling_ball_number'].includes(gProp) && ['tack_ball', 'rolling_ball_number'].includes(oProp);
   let unitsComparable = gUnit === oUnit || (gUnit === '' || oUnit === '') || (gFam === 'tack' && ((gUnit === 'n' && oUnit === 'n') || (gUnit === 'n/m' && oUnit === 'n/m')))
+    || ballNumberBasis
     || (loopTackBasis && ((gUnit === 'n' && (oUnit === 'n/25mm' || oUnit === 'n/25 mm')) || ((gUnit === 'n/25mm' || gUnit === 'n/25 mm') && oUnit === 'n')));
   if (!unitsComparable && gUnit && oUnit) {
     // Units of the same dimension can be compared after deterministic conversion (e.g. min <-> h).

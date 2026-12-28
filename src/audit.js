@@ -22,6 +22,7 @@ export const EVIDENCE_LEDGER_COLUMNS = [
 const POSITIVE_TEST_NUMERIC = [
   'relative_humidity_pct', 'peel_angle_deg', 'peel_speed_mm_s', 'peel_dwell_time_s', 'peel_specimen_width_mm',
   'loop_tack_specimen_width_mm', 'loop_tack_contact_area_mm2', 'loop_tack_contact_time_s', 'loop_tack_separation_speed_mm_s',
+  'rolling_ball_diameter_mm', 'rolling_ball_mass_g', 'rolling_ball_incline_angle_deg', 'rolling_ball_runup_distance_mm',
   'static_shear_load_N', 'lap_joint_width_mm', 'lap_joint_length_mm', 'lap_joint_area_mm2', 'static_shear_dwell_time_s',
   'static_shear_test_duration_s', 'probe_diameter_mm', 'probe_area_mm2', 'contact_force_N', 'contact_pressure_kPa',
   'contact_time_s', 'separation_speed_mm_s',
@@ -34,6 +35,7 @@ const TEST_NUMERIC = [
   'test_temperature_C', 'relative_humidity_pct', 'peel_angle_deg', 'peel_speed_mm_s', 'peel_dwell_time_s',
   'peel_specimen_width_mm', 'loop_tack_specimen_width_mm', 'loop_tack_contact_area_mm2', 'loop_tack_contact_time_s',
   'loop_tack_separation_speed_mm_s', 'static_shear_load_N', 'lap_joint_width_mm', 'lap_joint_length_mm',
+  'rolling_ball_diameter_mm', 'rolling_ball_mass_g', 'rolling_ball_incline_angle_deg', 'rolling_ball_runup_distance_mm',
   'lap_joint_area_mm2', 'static_shear_dwell_time_s', 'static_shear_test_duration_s', 'probe_diameter_mm',
   'probe_area_mm2', 'contact_force_N', 'contact_pressure_kPa', 'contact_time_s', 'separation_speed_mm_s',
 ];
@@ -382,6 +384,19 @@ export function auditBatch(result, opts = {}) {
       claim_id: `TEST:${r.observation_id ?? ''}`, claim_type: 'test_condition', entity_id: r.observation_id,
       row: r, property_or_field: [r.test_type, r.property].filter(Boolean).join(' / '), issues: [],
     });
+    // The unified test_conditions table has one row per observation even when the source
+    // reports no covariates. Such a blank row is a valid "not reported", not a missing quote.
+    const hasTextualCondition = ['probe_material', 'probe_shape', 'static_shear_load_source', 'lap_joint_area_source'].some((f) => {
+      const text = safeText(r[f]).trim().toLowerCase();
+      return text !== '' && !(f === 'probe_shape' && text === 'unknown');
+    });
+    if (targets.length === 0 && !hasTextualCondition) {
+      claim.match_level = 'not_applicable';
+      claim.numeric_check = 'not_applicable';
+      claim.consistency_check = 'no_condition_reported';
+      ledger.push(finishClaim(claim));
+      continue;
+    }
     recheck(claim, r, 'test_condition', targets, false);
   }
 
@@ -439,7 +454,8 @@ export function auditBatch(result, opts = {}) {
       const o = obsById.get(r.observation_id);
       if (!o) continue;
       const isProbe = /^probe_tack(_N)?$/.test(safeText(o.property));
-      const expectedType = isProbe ? 'probe_tack' : (o.property === 'loop_tack' ? 'loop_tack' : ((o.property === 'peel_180' || o.property === 'peel_90') ? 'peel' : 'static_shear'));
+      const isRollingBall = ['rolling_ball_tack', 'rolling_ball_number', 'tack_ball'].includes(o.property);
+      const expectedType = isProbe ? 'probe_tack' : (o.property === 'loop_tack' ? 'loop_tack' : (isRollingBall ? 'rolling_ball' : ((o.property === 'peel_180' || o.property === 'peel_90') ? 'peel' : 'static_shear')));
       if (r.test_type && r.test_type !== expectedType) addFinding('test_type_mismatch', 'error', 'test_condition', r.observation_id, `测试条件类型 ${r.test_type} 与观测性能 ${o.property} 不一致`);
       if (r.property && r.property !== o.property) addFinding('test_property_mismatch', 'error', 'test_condition', r.observation_id, `测试条件性能 ${r.property} 与观测 ${o.property} 不一致`);
     }

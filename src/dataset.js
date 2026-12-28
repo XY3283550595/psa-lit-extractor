@@ -21,6 +21,7 @@ const CONDITION_FEATURES = [
   'test_type', 'test_method', 'test_temperature_C', 'relative_humidity_pct',
   'peel_angle_deg', 'peel_speed_mm_s', 'peel_dwell_time_s', 'peel_specimen_width_mm',
   'loop_tack_specimen_width_mm', 'loop_tack_contact_area_mm2', 'loop_tack_contact_time_s', 'loop_tack_separation_speed_mm_s',
+  'rolling_ball_diameter_mm', 'rolling_ball_mass_g', 'rolling_ball_incline_angle_deg', 'rolling_ball_runup_distance_mm',
   'static_shear_load_N', 'lap_joint_width_mm', 'lap_joint_length_mm', 'lap_joint_area_mm2',
   'static_shear_dwell_time_s', 'static_shear_test_duration_s',
   'probe_material', 'probe_shape', 'probe_diameter_mm', 'probe_area_mm2',
@@ -729,7 +730,7 @@ function markdownReport(manifest) {
   L.push('');
   L.push('## 纳入与排除');
   L.push('');
-  L.push('- 仅纳入 `status=done` 文献、本体核心七项性能、`value_standard` 可解析为数值且有标准单位的观测。');
+  L.push('- 仅纳入 `status=done` 文献、本体核心九项性能（含滚球初粘；rolling_ball_number 为有序等级）、`value_standard` 可解析为数值且有标准单位的观测。');
   L.push(`- 默认排除论文自己的模型预测/理论值（quality_flag 含 model_predicted，排除 ${manifest.excluded.model_predicted} 条）；可用 includeEstimated=true 纳入并仍保留 is_estimated/quality_flag 列。`);
   L.push('- 读图估值（quality_flag 含 figure_read，is_estimated=true）属于实验观测的数字化估计，默认保留；同样保留其 is_estimated、quality_flag 与证据核验标记，可据此做敏感性分析或剔除。');
   L.push(`- 排除计数：非核心性能 ${manifest.excluded.unknown_property}；缺值/失联样品 ${manifest.excluded.missing_value}；非数值 ${manifest.excluded.non_numeric_value}；缺单位 ${manifest.excluded.missing_unit}；论文模型预测 ${manifest.excluded.model_predicted}；重复观测 ${manifest.excluded.duplicate_observation}。`);

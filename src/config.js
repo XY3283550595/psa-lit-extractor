@@ -49,7 +49,7 @@ const z = await loadZ();
 
 export const Config = z.object({
   enabledMetrics: z.array(z.string()).default([...ALL_METRICS])
-    .description('本次允许抽取的性能指标（初粘力 / 粘接力 / 内聚力，共 7 项）。可在侧栏「压敏胶指标」快捷入口或插件详情页勾选保存；旧批次与 ML 数据集不会被改写。')
+    .description('本次允许抽取的性能指标（初粘力 / 粘接力 / 内聚力，共 9 项：探针初粘应力/力、环形初粘、滚球初粘滚动距离/最大球号、180°/90° 剥离、持粘失效时间/规定时间位移）。可在侧栏「压敏胶指标」快捷入口或插件详情页勾选保存；旧批次与 ML 数据集不会被改写。')
     .volatile(),
   enabledFormulationAspects: z.array(z.string()).default([...ALL_FORMULATION_ASPECTS])
     .description('本次允许抽取的配方条件：配方组分（components）/ 工艺步骤（process_steps）/ 配方性质（formulation_context，含固含量、黏度、pH、Tg 等）。默认全开，可全部关闭做纯性能抽取；关闭项不进入提示与结果，样品标签与测试条件原文仍保留用于性能关联。')
