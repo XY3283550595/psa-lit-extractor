@@ -10,6 +10,13 @@ export const COMPONENT_ROLES = [
 export const COMPONENT_COLUMNS = [
   'batch_id', 'sample_id', 'component_index', 'name', 'role', 'amount_value', 'amount_text',
   'unit', 'basis', 'note',
+  'normalized_fraction', 'normalization_type', 'normalization_group', 'normalization_status', 'normalization_note',
+];
+
+// Derived-only columns (v0.11.0). Raw amount_value/amount_text/unit/basis are never rewritten;
+// these fields are recomputed deterministically from the structured component rows.
+export const COMPONENT_NORMALIZATION_COLUMNS = [
+  'normalized_fraction', 'normalization_type', 'normalization_group', 'normalization_status', 'normalization_note',
 ];
 
 function asText(v, max = 500) {
@@ -50,7 +57,13 @@ export function normalizeComponentUnit(unit) {
   if (/^phm$/i.test(s)) return 'phm';
   if (/^(?:parts?|份)$/i.test(s)) return 'parts';
   if (/^(?:ratio|比例)$/i.test(s)) return 'ratio';
-  if (/^(?:g|mg|kg|μg|µg|ug|ml|l|μl|µl|ul|mol|mmol|eq|equiv)$/i.test(s)) return s.toLowerCase().replace('μ', 'µ');
+  if (/^(?:g|mg|kg|μg|µg|ug|ml|l|μl|µl|ul|mol|mmol|umol|μmol|µmol|eq|equiv)$/i.test(s)) {
+    const low = s.toLowerCase().replace(/μ/g, 'µ');
+    if (low === 'ug') return 'µg';
+    if (low === 'ul') return 'µl';
+    if (low === 'umol') return 'µmol';
+    return low;
+  }
   if (/^(?:wt|质量)$/i.test(s)) return 'wt';
   return s;
 }
@@ -67,11 +80,152 @@ export function parseAmountNumber(value) {
   if (!m) return null;
   if (m[2]) {
     const unit = normalizeComponentUnit(m[2]);
-    const allowed = new Set(['wt%', 'mol%', 'vol%', 'phr', 'phm', 'parts', 'ratio', 'g', 'mg', 'kg', 'μg', 'µg', 'ml', 'l', 'μl', 'µl', 'mol', 'mmol', 'eq', 'equiv', '%']);
+    const allowed = new Set(['wt%', 'mol%', 'vol%', 'phr', 'phm', 'parts', 'ratio', 'g', 'mg', 'kg', 'μg', 'µg', 'ml', 'l', 'μl', 'µl', 'mol', 'mmol', 'µmol', 'eq', 'equiv', '%']);
     if (!allowed.has(unit)) return null;
   }
   const n = Number(m[1]);
   return Number.isFinite(n) ? n : null;
+}
+
+// Additive unit families. Only amounts in the same family AND with the same normalized basis
+// participate in one normalization group. %, wt%, mol%, vol%, ratio, phr, phm and parts stay
+// in separate families; mass/volume/mole units may be converted inside their own family.
+const UNIT_FAMILY_INFO = new Map([
+  ['wt%', { family: 'wt%', label: 'wt%', factor: 1, type: 'wt_percent_share' }],
+  ['mol%', { family: 'mol%', label: 'mol%', factor: 1, type: 'mol_percent_share' }],
+  ['vol%', { family: 'vol%', label: 'vol%', factor: 1, type: 'vol_percent_share' }],
+  ['%', { family: '%', label: '%', factor: 1, type: 'percent_share' }],
+  ['ratio', { family: 'ratio', label: 'ratio', factor: 1, type: 'ratio_share' }],
+  ['phr', { family: 'phr', label: 'phr', factor: 1, type: 'phr_share' }],
+  ['phm', { family: 'phm', label: 'phm', factor: 1, type: 'phm_share' }],
+  ['parts', { family: 'parts', label: 'parts', factor: 1, type: 'parts_share' }],
+  ['g', { family: 'mass', label: 'g', factor: 1, type: 'mass_fraction' }],
+  ['mg', { family: 'mass', label: 'g', factor: 0.001, type: 'mass_fraction' }],
+  ['kg', { family: 'mass', label: 'g', factor: 1000, type: 'mass_fraction' }],
+  ['μg', { family: 'mass', label: 'g', factor: 1e-6, type: 'mass_fraction' }],
+  ['µg', { family: 'mass', label: 'g', factor: 1e-6, type: 'mass_fraction' }],
+  ['ml', { family: 'volume', label: 'ml', factor: 1, type: 'volume_fraction' }],
+  ['l', { family: 'volume', label: 'ml', factor: 1000, type: 'volume_fraction' }],
+  ['μl', { family: 'volume', label: 'ml', factor: 0.001, type: 'volume_fraction' }],
+  ['µl', { family: 'volume', label: 'ml', factor: 0.001, type: 'volume_fraction' }],
+  ['mol', { family: 'mole', label: 'mol', factor: 1, type: 'mole_fraction' }],
+  ['mmol', { family: 'mole', label: 'mol', factor: 0.001, type: 'mole_fraction' }],
+  ['μmol', { family: 'mole', label: 'mol', factor: 1e-6, type: 'mole_fraction' }],
+  ['µmol', { family: 'mole', label: 'mol', factor: 1e-6, type: 'mole_fraction' }],
+]);
+
+function finiteAmountValue(v) {
+  if (typeof v === 'number') return Number.isFinite(v) ? v : null;
+  if (typeof v === 'string' && v.trim() !== '') {
+    const n = Number(v);
+    return Number.isFinite(n) ? n : null;
+  }
+  return null;
+}
+
+function formatAmountNumber(n) {
+  if (!Number.isFinite(n)) return '';
+  const rounded = Number.parseFloat(n.toPrecision(10));
+  return String(rounded);
+}
+
+// Deterministic within-group normalization for structured formulation components.
+//
+// For each sample, rows sharing (additive unit family, normalized basis) form a candidate group.
+// If every member has a single finite non-negative amount, at least two members exist and the
+// converted total is positive, normalized_fraction = member amount / group total (0..1, sums to
+// 1 within the group). Otherwise the whole group is left unnormalized. status=complete means the
+// group covers every structured component row of the sample; partial means the group is a valid
+// subset with other sample components outside it; not_normalizable means fraction is null.
+// This never invents missing amounts, never crosses basis/unit families and never forces a
+// complete recipe to 100% when the paper only quantified a subset.
+export function applyFormulationNormalization(components, sampleId = '') {
+  const list = Array.isArray(components) ? components : [];
+  const sid = asText(sampleId, 120);
+  const rows = list.map((c) => {
+    const src = c && typeof c === 'object' ? c : {};
+    const unit = normalizeComponentUnit(src.unit);
+    return {
+      base: { ...src },
+      unit,
+      info: UNIT_FAMILY_INFO.get(unit) || null,
+      basisKey: normLabel(src.basis),
+      amount: finiteAmountValue(src.amount_value),
+    };
+  });
+  const groups = new Map();
+  rows.forEach((r, i) => {
+    if (!r.info) return;
+    const key = `${r.info.family}\u0000${r.basisKey}`;
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(i);
+  });
+  const result = rows.map((r) => ({
+    ...r.base,
+    normalized_fraction: null,
+    normalization_type: '',
+    normalization_group: '',
+    normalization_status: 'not_normalizable',
+    normalization_note: '',
+  }));
+  let groupSeq = 0;
+  for (const indices of groups.values()) {
+    groupSeq += 1;
+    const groupId = sid ? `${sid}:G${groupSeq}` : `G${groupSeq}`;
+    const info = rows[indices[0]].info;
+    const missing = indices.filter((i) => rows[i].amount === null);
+    const negative = indices.filter((i) => rows[i].amount !== null && rows[i].amount < 0);
+    const converted = indices.map((i) => (rows[i].amount === null ? null : rows[i].amount * rows[i].info.factor));
+    const convertedSum = converted.reduce((acc, v) => acc + (v === null ? 0 : v), 0);
+    const units = new Set(indices.map((i) => rows[i].unit));
+    const sameUnit = units.size === 1;
+    const displayUnit = sameUnit ? rows[indices[0]].unit : info.label;
+    const shownTotal = sameUnit ? indices.reduce((acc, i) => acc + (rows[i].amount ?? 0), 0) : convertedSum;
+    let reason = '';
+    if (missing.length > 0) reason = 'missing_amount';
+    else if (negative.length > 0) reason = 'negative_amount';
+    else if (!Number.isFinite(convertedSum)) reason = 'non_finite_total';
+    else if (convertedSum <= 0) reason = 'zero_total';
+    else if (indices.length < 2) reason = 'single_component';
+    const normalized = !reason;
+    const coversAll = indices.length === list.length;
+    for (let k = 0; k < indices.length; k++) {
+      const i = indices[k];
+      const out = result[i];
+      out.normalization_group = groupId;
+      if (normalized) {
+        out.normalized_fraction = converted[k] / convertedSum;
+        out.normalization_type = info.type;
+        out.normalization_status = coversAll ? 'complete' : 'partial';
+        const totalText = formatAmountNumber(shownTotal);
+        out.normalization_note = coversAll
+          ? `同组数值合计=${totalText} ${displayUnit}（组内归一，覆盖样品全部 ${list.length} 个结构化组分）`
+          : `同组数值合计=${totalText} ${displayUnit}（仅组内归一，样品另有 ${list.length - indices.length} 个组分未纳入本组）`;
+      } else if (reason === 'missing_amount') {
+        out.normalization_note = rows[i].amount === null
+          ? '未填写：amount_value 为空或非数值（同组不进行归一化）'
+          : `同组存在未定量组分，不进行归一化（${indices.length - missing.length}/${indices.length} 个有数值）`;
+      } else if (reason === 'negative_amount') {
+        out.normalization_note = '同组含负值，不进行归一化';
+      } else if (reason === 'non_finite_total') {
+        out.normalization_note = '同组换算后合计不是有限数值，不进行归一化';
+      } else if (reason === 'zero_total') {
+        out.normalization_note = '同组数值合计为 0，无法归一化';
+      } else if (reason === 'single_component') {
+        out.normalization_note = '同组仅 1 个数值组分，不足以归一化';
+      }
+    }
+  }
+  // Rows with an unrecognized/empty/additive-incompatible unit never enter a group.
+  rows.forEach((r, i) => {
+    if (r.info) return;
+    const note = r.unit
+      ? `未归一：单位 ${r.unit} 不属于可归一化的组成用量单位`
+      : '未归一：用量单位为空，无法确认可加性';
+    result[i].normalization_group = '';
+    result[i].normalization_note = r.amount === null && !r.unit ? '未填写：amount_value 为空或非数值，且用量单位为空' : note;
+  });
+  return result;
 }
 
 // Accept one raw LLM component object; emit the stable public structure.

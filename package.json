@@ -1,12 +1,12 @@
 {
   "name": "@local/psa-lit-extractor",
-  "version": "0.10.0",
+  "version": "0.11.1",
   "private": true,
-  "description": "从压敏胶文献 PDF 抽取配方/工艺、结构化配方组分、工艺步骤与配方上下文及性能数据（含探针初粘测试条件、统一测试条件、读图估值 + 像素数字化校准）；可在 DSH 插件详情页及侧栏底部「压敏胶指标」快捷入口前端勾选允许抽取的性能指标（初粘力/粘接力/内聚力）和配方条件（配方组分/工艺步骤/配方上下文），保存后对下一次抽取生效；短样品编号并记录标签对齐方式，输出独立批次表并标注抽取插件版本号；v0.10.0 新增滚球初粘抽取（滚动距离 rolling_ball_tack 统一 mm；最大球号 rolling_ball_number 为有序无量纲等级；钢球直径/质量、斜面倾角、助跑距离等作为结构化 test_condition，不改变主观测值），并允许按初粘力组独立启停；v0.9.0 起提供证据与一致性审计（逐条证据台账、引文重定位与数字字面检查、引用/计数/探针与搭接几何校验、psa_audit 工具），支持按金标准库回测及跨批次抗泄漏机器学习数据集构建（稳定内容哈希 ID、分组切分，含工艺步骤与配方上下文长表）。",
+  "description": "从压敏胶文献 PDF 抽取配方/工艺、结构化配方组分、工艺步骤与配方上下文及性能数据（含探针初粘测试条件、统一测试条件、读图估值 + 像素数字化校准）；可在 DSH 插件详情页及侧栏底部「压敏胶指标」快捷入口前端勾选允许抽取的性能指标（初粘力/粘接力/内聚力）和配方条件（配方组分/工艺步骤/配方上下文），保存后对下一次抽取生效；短样品编号并记录标签对齐方式，输出独立批次表并标注抽取插件版本号；v0.11.1 起每次抽取写入独立的本地开始时间目录（YYYYMMDD-HHMMSS，同秒冲突追加 -2/-3…），相同 batchId 不复用旧目录，旧版 <batchId>/ 目录继续兼容；v0.11.0 新增配方组分派生归一化（同一样品、同一计量单位族且同一 basis 的组内占比 normalized_fraction 0–1，标注 complete/partial/not_normalizable；原始用量不改，不补造缺失或跨基准合并，旧批次导出/建数据集时按同一规则派生）；v0.10.0 起支持滚球初粘抽取（滚动距离 rolling_ball_tack 统一 mm；最大球号 rolling_ball_number 为有序无量纲等级；钢球直径/质量、斜面倾角、助跑距离等作为结构化 test_condition，不改变主观测值），并允许按初粘力组独立启停；v0.9.0 起提供证据与一致性审计（逐条证据台账、引文重定位与数字字面检查、引用/计数/探针与搭接几何校验、psa_audit 工具），支持按金标准库回测及跨批次抗泄漏机器学习数据集构建（稳定内容哈希 ID、分组切分，含工艺步骤与配方上下文长表）。",
   "type": "module",
   "main": "index.js",
   "scripts": {
-    "test": "node test/probe.test.mjs && node test/formulation.test.mjs && node test/version.test.mjs && node test/conditions.test.mjs && node test/context.test.mjs && node test/dataset.test.mjs && node test/formulation_scope.test.mjs && node test/frontend.test.mjs && node test/audit.test.mjs && node test/rolling_ball.test.mjs"
+    "test": "node test/probe.test.mjs && node test/formulation.test.mjs && node test/formulation_normalization.test.mjs && node test/version.test.mjs && node test/conditions.test.mjs && node test/context.test.mjs && node test/dataset.test.mjs && node test/formulation_scope.test.mjs && node test/frontend.test.mjs && node test/audit.test.mjs && node test/rolling_ball.test.mjs && node test/run_dir.test.mjs"
   },
   "exports": {
     ".": "./index.js",

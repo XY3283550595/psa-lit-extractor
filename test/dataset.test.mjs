@@ -137,7 +137,7 @@ function csvRows(file) {
 }
 
 test('dataset: dedicated columns exist and build is deterministic with stable content-hash IDs', () => {
-  assert.equal(DATASET_SCHEMA_VERSION, '1.1');
+  assert.equal(DATASET_SCHEMA_VERSION, '1.2');
   for (const c of ['obs_uid', 'doc_uid', 'sample_uid', 'group_id', 'split', 'substrate', 'test_type', 'probe_material', 'contact_force_N', 'plugin_version']) {
     assert.ok(DATASET_COLUMNS.includes(c), `missing ${c}`);
   }

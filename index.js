@@ -6,7 +6,7 @@ import { Config, readConfig } from './src/config.js';
 import { ALL_METRICS } from './src/metrics.js';
 import { ALL_FORMULATION_ASPECTS, formulationAspectsPayload } from './src/formulation_scope.js';
 import { registerMetricsRoute, METRICS_ROUTE_PATH } from './src/settings.js';
-import { batchId, makeLogger, fmtDate, BUILD_MARK, PLUGIN_VERSION } from './src/util.js';
+import { batchId, reserveExtractionDir, makeLogger, fmtDate, BUILD_MARK, PLUGIN_VERSION } from './src/util.js';
 import { createLlm } from './src/llm.js';
 import { readPdfPages } from './src/pdf.js';
 import { AUDIT_SCHEMA_VERSION, AUDIT_GATES, EVIDENCE_LEDGER_COLUMNS } from './src/audit.js';
@@ -17,7 +17,7 @@ import { writeBatchFiles, writeJsonAtomic, SAMPLE_COLUMNS, OBSERVATION_COLUMNS, 
 import { PROPERTIES, ONTOLOGY_PROMPT } from './src/ontology.js';
 import { resolveBatchDir, findBatchDirs, runBacktest, loadGold, normalizeDoi } from './src/backtest.js';
 import { PROBE_CONDITION_COLUMNS, PROBE_PROPERTIES, PROBE_SHAPES } from './src/probe.js';
-import { COMPONENT_COLUMNS, COMPONENT_ROLES } from './src/formulation.js';
+import { COMPONENT_COLUMNS, COMPONENT_ROLES, COMPONENT_NORMALIZATION_COLUMNS } from './src/formulation.js';
 import { TEST_CONDITION_COLUMNS, TEST_TYPES } from './src/conditions.js';
 import {
   PROCESS_STEP_COLUMNS, PROCESS_STEP_TYPES, FORMULATION_CONTEXT_COLUMNS,
@@ -35,8 +35,8 @@ const GUIDANCE = [
   '探针初粘附加测试条件：每条 probe_tack / probe_tack_N 观测旁可带结构化的 probe_conditions 记录（探针材质/形状/直径mm/面积mm²、接触力N、接触压力kPa、接触时间s、分离速度mm/s、测试温度°C 及原文证据页码），输出到 probe_conditions.csv 与 Excel 的“探针测试条件”工作表；该表是解释初粘力差异的协变量，不改变初粘力主值、不参与回测。',
   '统一测试条件（2026-12-25 起，v0.7.0）：新增按测试类型组织的 test_conditions 宽表（一行一条观测），与每条观测按 observation_id 一对一；test_type 分为 probe_tack（探针初粘，同 probe_conditions 投影）、loop_tack（环形初粘宽度/接触面积/接触时间/分离速度等）、rolling_ball（滚球初粘，钢球直径 mm/质量 g/斜面倾角 deg/助跑距离 mm 等协变量）、peel（角度/速度/停留时间/试样宽度等）、static_shear（持粘载荷/搭接宽度/长度/面积/停留时间/测试时长等），另含温度、湿度、方法、原文证据与 condition_evidence_verified。输出 test_conditions.csv、Excel「测试条件」工作表、SQLite test_conditions 表；未报告留空，不改变主观测值。',
   '结构化工艺与配方上下文（v0.7.1）：样品抽取新增 process_steps（按实际顺序的工艺步骤：step_type、operation、temperature_C、time_s、heating_rate_C_min、pressure_kPa、relative_humidity_pct、uv_dose_mJ_cm2、uv_wavelength_nm、coating_speed_m_min、coating_thickness_um、atmosphere，仅原文明确报告时填数值并换算为固定单位，否则空）和 formulation_context（配方状态/特性：property 取 solids_content/viscosity/ph/appearance/density/mixing_ratio/neutralization_degree/molecular_weight/acid_value/hydroxyl_value/glass_transition_temperature_C/other；value_text 保留原文值，value_numeric 仅在单一明确数值且单位可规范化时填写，unit 为规范单位，basis 为原文依据）。每条带 evidence_quote/evidence_page/evidence_verified，抽取后逐字核验。输出 process_steps.csv、formulation_context.csv，以及 Excel「工艺步骤」「配方上下文」工作表和 SQLite 同名表；samples.csv 增加 process_step_count / formulation_context_count；老批次对应 CSV 只有表头，不从自由文本猜造。',
-  '配方与性能关联（2026-12-25 起）：samples 增加结构化配方组分数及 components_json，并另出 components.csv（一行一个组分：name/role/amount_value/amount_text/unit/basis/note；不做归一化或补 100%）。样品编号采用批次内短号 F001…（配方抽取建立的样品）与 U001…（仅由性能观测标签自动补建的样品）。性能观测优先按标签精确/别名确定性匹配，剩余描述性标签才由模型结合配方与上下文对齐；observations 保留 sample_label_original 与 link_status（exact/alias/llm_matched/auto_created）。',
-  '跨批次机器学习数据集（v0.7.0；v0.7.1 增加结构化工艺/配方上下文）：psa_dataset 扫描同一输出目录下多个已完成批次，按文档身份选最新成功抽取并去重，生成稳定内容哈希 ID（doc_uid/sample_uid/obs_uid/group_id，以及组分的 component_uid、工艺步骤的 step_uid、配方上下文的 context_uid）与防泄漏切分：同一文档或共享完全相同结构化配方的文档处于同一连通组，整组只进入 train/val/test 之一。输出 dataset.csv、train/val/test.csv、samples.csv、components.csv、process_steps.csv、formulation_context.csv、documents.csv、splits.csv、schema.json、manifest.json、dataset_report.md（schema 1.1）；默认输出到 <outputDir>/ml_dataset。process_steps / formulation_context 为样品级长表，通过 sample_uid 关联 samples/dataset，并带 group_id 与 split。默认保留读图估值（is_estimated=true/quality_flag=figure_read），只排除论文模型预测（quality_flag 含 model_predicted）；includeEstimated=true 可纳入模型预测。',
+  '配方与性能关联（2026-12-25 起）：samples 增加结构化配方组分数及 components_json，并另出 components.csv（一行一个组分：name/role/amount_value/amount_text/unit/basis/note；v0.11.0 起另含派生归一化列 normalized_fraction/normalization_type/normalization_group/normalization_status/normalization_note）。原始 amount_value/amount_text/unit/basis 保留不改；normalized_fraction 仅对同一样品、同一计量单位族且同一 basis 的数值组分计算为组内占比（0–1，组内合计为 1），不跨单位族/基准、不补造缺失、不对缺量/负值/零合计归一，也不把非组成单位当成份额或强行补足 100%。normalization_status：complete=该组覆盖样品全部结构化组分；partial=仅归一其中一组；not_normalizable=未归一（占比留空，原因见 normalization_note）。样品编号采用批次内短号 F001…（配方抽取建立的样品）与 U001…（仅由性能观测标签自动补建的样品）。性能观测优先按标签精确/别名确定性匹配，剩余描述性标签才由模型结合配方与上下文对齐；observations 保留 sample_label_original 与 link_status（exact/alias/llm_matched/auto_created）。',
+  '跨批次机器学习数据集（v0.7.0；v0.7.1 增加结构化工艺/配方上下文；v0.11.0 为 schema 1.2 增加组分归一化列）：psa_dataset 扫描同一输出目录下多个已完成批次，按文档身份选最新成功抽取并去重，生成稳定内容哈希 ID（doc_uid/sample_uid/obs_uid/group_id，以及组分的 component_uid、工艺步骤的 step_uid、配方上下文的 context_uid）与防泄漏切分：同一文档或共享完全相同结构化配方的文档处于同一连通组，整组只进入 train/val/test 之一。输出 dataset.csv、train/val/test.csv、samples.csv、components.csv、process_steps.csv、formulation_context.csv、documents.csv、splits.csv、schema.json、manifest.json、dataset_report.md（schema 1.2）；默认输出到 <outputDir>/ml_dataset。process_steps / formulation_context 为样品级长表，通过 sample_uid 关联 samples/dataset，并带 group_id 与 split。components.csv 与 samples.components_json 带 normalized_fraction / normalization_type / normalization_group / normalization_status / normalization_note；旧批次在构建时按同一确定性规则在内存派生，不回写原批次；component_uid 与配方指纹只用原始组分内容，分组归属不因归一化列改变。默认保留读图估值（is_estimated=true/quality_flag=figure_read），只排除论文模型预测（quality_flag 含 model_predicted）；includeEstimated=true 可纳入模型预测。',
   '工具：psa_library（查看 Zotero 库、PDF 目录与金标准现状）、psa_extract（开始抽取；默认等待完成，wait=false 可后台跑）、psa_status（查看批次进度/结果）、psa_backtest（按 DOI+指标族+单位+条件+数值容差对金标准回测，报告命中率）、psa_export（重新生成批次文件）、psa_dataset（跨批次构建 ML 数据集并做防泄漏切分）、psa_schema（字段与指标本体说明）。',
   '抓取范围前端（v0.8.0 性能指标，v0.8.2 配方条件）：DSH 侧栏底部的「压敏胶指标」快捷入口（设置/账号区旁，折叠侧栏时显示图标，点击后打开「压敏胶抓取设置」）会弹出紧凑设置面板；也可从 DSH 插件详情页的「压敏胶抓取指标」卡片设置。两处都可按初粘力 / 粘接力 / 内聚力勾选允许抽取的 9 项性能指标（初粘力下新增滚球初粘·滚动距离与滚球初粘·最大球号，配置项 enabledMetrics，至少启用 1 项），并新增按「配方条件」组勾选配方组分 components、工艺步骤 process_steps、配方性质 formulation_context（固含量、黏度、pH、Tg 等，配置项 enabledFormulationAspects，默认三项全开，可全关做纯性能抽取）。保存后仅对下一次新抽取生效：已启用的性能和配方条件才进入模型提示与结果校验/导出，关闭的配方方面不会被抽出，也不会由标签自动补建；样品标签、体系、测试条件与基材等关联信息仍保留。已有批次、ML 数据集与历史缓存不会被改写，但当前启用范围参与缓存键，切换范围后不会误用其他范围的缓存；回测与 psa_dataset 也不按当前开关筛减历史数据。psa_extract 与 psa_status 会显示当次实际启用的性能指标与配方条件范围。',
   '典型流程：用户说“从文献里抽数据/抽取压敏胶配方性能”时，先用 psa_library 确认是否有可用 PDF，再用 psa_extract；长任务可 wait=false 后用 psa_status 轮询。抽取完成后按需 psa_backtest。数据只写入输出目录的独立新批次，不改 Zotero、现有库或金标准。',
@@ -44,6 +44,8 @@ const GUIDANCE = [
   '证据与一致性审计（v0.9.0，借鉴 ThermoML agentic framework 的分级证据门控与来源 ID 思路）：每次新抽取与 psa_export 会在原有 evidence_verified 之外生成 evidence_ledger.csv（逐条主张：观测、探针条件、统一条件、工艺步骤、配方上下文）、audit_report.json、audit_report.md，并在 result.json.audit / 报告概览中给出 pass / pass_with_warnings / review_required。deterministic 检查包括引文在页文本中重定位、数字是否字面出现（换算/派生量仅告警）、ID/每观测恰一条件/样品计数/正数等引用与一致性、平头圆柱面积 A=πd²/4 与压力-力、搭接面积=宽×长。它只是词法/结构审计，不判断语义真值或实验有效性；无页文本（旧批次/缓存）时标为 stored_flags_only/not_rechecked，不冒充重新核对原文。psa_audit 可对已有批次重新审计：本地原 PDF 仍可用时重读页文本；缺失时保留已有完整审计或降级为存储标记复查。审计不修改观测值、金标准、历史批次或 ML 数据集。',
   '工具新增 psa_audit（对批次做证据与一致性审计；校验引文、数字字面、ID/计数与探针/搭接几何）。审计结论不是科学正确性的证明；pass_with_warnings 建议人工抽检，review_required 先处理错误。',
   '滚球初粘（v0.10.0）：初粘力下新增两项独立指标——rolling_ball_tack 为球在胶面停止前滚过的距离（统一 mm；反向指标，数值越小初粘越好，保持原方向，不取倒数），rolling_ball_number 为最大可粘球号（有序等级，value_standard 保留正球号数值，unit_standard=dimensionless）；后者兼容旧名 tack_ball/旧金标准球号回测，但不与滚动距离、钢球直径、探针/环形初粘混配。原文须明确是水平胶面滚球法；钢球直径/质量、斜面倾角、释放点到胶面的助跑距离等写入 test_conditions（test_type=rolling_ball）的 rolling_ball_diameter_mm / rolling_ball_mass_g / rolling_ball_incline_angle_deg / rolling_ball_runup_distance_mm，仅作解释协变量，不改变主值、不参与回测。滚动距离支持长度单位换算，最大球号仅接受正球号及等级标签/无量纲/空单位，带长度单位的球号或直径不会被当成球号；看不清等级/方向/口径时留空。可在初粘力组内单项启停，旧批次不改写。',
+  '配方组分归一化（v0.11.0）：components.csv / Excel「配方组分」/ SQLite components / samples.components_json / ML 数据集 components 增加派生列 normalized_fraction（组内占比，0–1）、normalization_type、normalization_group、normalization_status、normalization_note。按同一样品、同一计量单位族（wt% / mol% / vol% / % / ratio / phr / phm / parts 各自独立；mass、volume、mole 各自族内换算）且同一规范化 basis 分组；仅当组内所有成员都有有限非负数值、成员至少 2 个且合计 > 0 才归一。complete=组覆盖样品全部结构化组分；partial=仅归一其中一组，样品还有其他组分未纳入；not_normalizable=占比留空，原因见 note。原始 amount_value/amount_text/unit/basis 不改，不跨单位族/基准；当量(eq)等非组成单位不归一，ratio 仅在自身 group 内取相对份额、不与质量/摩尔/百分比混合；不补造缺失、不强制补足 100%。新抽取在 assignIds 时派生并存储；psa_export 与 psa_dataset 对旧批次按同一规则派生（旧批次文件默认不被改写，重新导出时才写出派生列）；归一化不改变观测值、金标准、回测或配方分组。',
+  '输出目录（v0.11.1）：每次抽取都在输出目录下新建一个以本地抽取开始时间命名的独立文件夹，格式 <YYYYMMDD-HHMMSS>，如同一秒内多次启动或同名目录已存在则追加 -2、-3…；每次抽取都新建目录，不复用旧结果。batchId 仍是逻辑批次号（默认 NB-YYYYMMDD-HHMMSS，可自定义），xlsx/sqlite 仍以 batchId 命名（位于时间目录内）；psa_status / psa_export / psa_backtest / psa_audit / psa_dataset 可按逻辑 batchId、latest 或批次目录路径定位，旧版 outputDir/<batchId>/ 批次目录保持兼容、不被改写。',
   'v1 限制：不识别图片型扫描件（无文字层）；中文/专利仅尽力支持。模型调用按插件配置（DeepSeek API Key 或当前对话模型）。',
 ].join('\n');
 
@@ -68,8 +70,17 @@ function renderText(lines) {
   return [{ type: 'text', text: Array.isArray(lines) ? lines.join('\n') : String(lines ?? '') }];
 }
 
-function batchFilesSummary(batchDir) {
-  const bid = path.basename(batchDir);
+function batchFilesSummary(batchDir, batch = '') {
+  let bid = String(batch || '');
+  if (!bid) {
+    for (const f of ['result.json', 'progress.json']) {
+      try {
+        const meta = JSON.parse(fs.readFileSync(path.join(batchDir, f), 'utf8'));
+        if (meta?.batchId) { bid = String(meta.batchId); break; }
+      } catch { /* try next */ }
+    }
+  }
+  if (!bid) bid = path.basename(batchDir);
   return {
     dir: path.resolve(batchDir),
     samples: path.join(batchDir, BATCH_FILES.samples),
@@ -98,6 +109,7 @@ function renderExtractResult(value) {
   L.push(`批次目录: ${value.batchDir}`);
   L.push(`样品: ${value.counts?.samples ?? value.samples?.length ?? 0}；观测: ${value.counts?.observations ?? value.observations?.length ?? 0}`);
   if (value.counts?.components !== undefined) L.push(`结构化配方组分: ${value.counts?.components ?? 0} 条（见 components.csv / “配方组分”工作表）`);
+  if (value.counts?.normalizedComponents !== undefined) L.push(`已归一化组分: ${value.counts.normalizedComponents} / ${value.counts.components ?? 0} 条（complete 组 ${value.counts.completeNormalizationGroups ?? 0}，partial 组 ${value.counts.partialNormalizationGroups ?? 0}；见 normalization_status / normalization_note）`);
   if (value.counts?.processSteps !== undefined) L.push(`结构化工艺步骤: ${value.counts?.processSteps ?? 0} 条（见 process_steps.csv / “工艺步骤”工作表）`);
   if (value.counts?.formulationContext !== undefined) L.push(`结构化配方上下文: ${value.counts?.formulationContext ?? 0} 条（见 formulation_context.csv / “配方上下文”工作表）`);
   L.push(`模型调用: ${value.llm?.calls ?? 0} 次；后端: ${value.llm?.lastBackend || '—'}；token: prompt ${value.llm?.promptTokens ?? 0} / completion ${value.llm?.completionTokens ?? 0}`);
@@ -115,7 +127,7 @@ function renderExtractResult(value) {
 function buildExtractTool(ctx, getCfg) {
   return {
     name: 'psa_extract',
-    description: 'Extract PSA samples (formulation/process), structured formulation components (name/role/amount/unit/basis), structured process steps (process_steps: step_type/operation/temperature_C/time_s/heating_rate_C_min/pressure_kPa/relative_humidity_pct/uv_dose_mJ_cm2/uv_wavelength_nm/coating_speed_m_min/coating_thickness_um/atmosphere, numeric only when clearly reported and unit-normalizable) and formulation context (formulation_context: property/value_text/value_numeric/unit/basis for solids_content/viscosity/ph/appearance/density/mixing_ratio/neutralization_degree/molecular_weight/acid_value/hydroxyl_value/glass_transition_temperature_C/other) into process_steps.csv, formulation_context.csv and dedicated Excel sheets, plus numeric property observations from local PDF literature into an independent batch (CSV/Excel/JSON/SQLite), with evidence quote + page per value. Outputs are stamped with the extracting plugin version (result.json pluginVersion, documents plugin_version, report and Excel notes). Samples use short batch-local IDs (F001… for formulation samples, U001… for observation-only auto-created samples); observations keep sample_label_original and link_status. Test-condition covariates are captured in a unified test_conditions table (probe_tack / loop_tack / rolling_ball / peel / static_shear: temperature, humidity, speed, dwell, width/area, ball diameter/mass/incline/run-up, static load etc., with evidence), exported as test_conditions.csv and a dedicated Excel sheet; probe_conditions.csv remains as the probe-specific view. Conditions do not replace main property values. Extraction scope is controlled by plugin config: enabledMetrics selects the core performance metrics (at least one), and enabledFormulationAspects independently enables components, process_steps and/or formulation_context (all enabled by default; an empty list means performance-only extraction). Both scopes are set in the sidebar quick panel or plugin-detail front-end card; only enabled metrics and formulation aspects are prompted and allowed in outputs and in the cache key, while sample labels, systems and raw test conditions remain available for linking. Formulation scope changes do not modify existing batches or ML datasets. Default waits for completion; set wait=false for a long run, then poll psa_status. Args: paths[] (explicit PDF files or folders), dirs[] (folders scanned recursively for PDFs), source (auto|zotero|pdf_dir), doi, tag, limit, outputDir, batchId, backend (auto|api|harness), model, concurrency, docConcurrency (documents processed in parallel, default 2), cache (reuse earlier extraction of the same PDF+model+params, default true), wait, overwrite. Local inputs (paths/dirs) skip Zotero discovery and identify DOI/title/year from the PDF itself.',
+    description: 'Extract PSA samples (formulation/process), structured formulation components (name/role/amount/unit/basis), structured process steps (process_steps: step_type/operation/temperature_C/time_s/heating_rate_C_min/pressure_kPa/relative_humidity_pct/uv_dose_mJ_cm2/uv_wavelength_nm/coating_speed_m_min/coating_thickness_um/atmosphere, numeric only when clearly reported and unit-normalizable) and formulation context (formulation_context: property/value_text/value_numeric/unit/basis for solids_content/viscosity/ph/appearance/density/mixing_ratio/neutralization_degree/molecular_weight/acid_value/hydroxyl_value/glass_transition_temperature_C/other) into process_steps.csv, formulation_context.csv and dedicated Excel sheets, plus numeric property observations from local PDF literature into an independent batch (CSV/Excel/JSON/SQLite), with evidence quote + page per value. Every run creates its own new folder named by local extraction start time (YYYYMMDD-HHMMSS, with -2, -3… on same-second collisions) under outputDir; batchId remains the logical batch label and xlsx/sqlite file names still use it. Outputs are stamped with the extracting plugin version (result.json pluginVersion, documents plugin_version, report and Excel notes). Samples use short batch-local IDs (F001… for formulation samples, U001… for observation-only auto-created samples); observations keep sample_label_original and link_status. Test-condition covariates are captured in a unified test_conditions table (probe_tack / loop_tack / rolling_ball / peel / static_shear: temperature, humidity, speed, dwell, width/area, ball diameter/mass/incline/run-up, static load etc., with evidence), exported as test_conditions.csv and a dedicated Excel sheet; probe_conditions.csv remains as the probe-specific view. Conditions do not replace main property values. Extraction scope is controlled by plugin config: enabledMetrics selects the core performance metrics (at least one), and enabledFormulationAspects independently enables components, process_steps and/or formulation_context (all enabled by default; an empty list means performance-only extraction). Both scopes are set in the sidebar quick panel or plugin-detail front-end card; only enabled metrics and formulation aspects are prompted and allowed in outputs and in the cache key, while sample labels, systems and raw test conditions remain available for linking. Formulation scope changes do not modify existing batches or ML datasets. Default waits for completion; set wait=false for a long run, then poll psa_status. Args: paths[] (explicit PDF files or folders), dirs[] (folders scanned recursively for PDFs), source (auto|zotero|pdf_dir), doi, tag, limit, outputDir, batchId, backend (auto|api|harness), model, concurrency, docConcurrency (documents processed in parallel, default 2), cache (reuse earlier extraction of the same PDF+model+params, default true), wait. Local inputs (paths/dirs) skip Zotero discovery and identify DOI/title/year from the PDF itself.',
     parameters: {
       type: 'object',
       properties: {
@@ -125,8 +137,8 @@ function buildExtractTool(ctx, getCfg) {
         doi: { type: 'string', description: 'Restrict by DOI (or DOI substring/title substring).' },
         tag: { type: 'string', description: 'Restrict by title/file/DOI substring.' },
         limit: { type: 'integer', description: 'Max documents this run (overrides cfg.maxDocs).' },
-        outputDir: { type: 'string', description: 'Base output directory; default from plugin config.' },
-        batchId: { type: 'string', description: 'Optional explicit batch id (alphanumeric, -, _). Default NB-YYYYMMDD-HHMMSS.' },
+        outputDir: { type: 'string', description: 'Base output directory; each run creates a fresh YYYYMMDD-HHMMSS timestamp folder inside it. Default from plugin config.' },
+        batchId: { type: 'string', description: 'Optional logical batch id (alphanumeric, ., -, _) recorded in metadata and used for xlsx/sqlite names; it does not name the folder. Default NB-YYYYMMDD-HHMMSS.' },
         backend: { type: 'string', enum: ['auto', 'api', 'harness'], description: 'Override llmBackend for this run.' },
         model: { type: 'string', description: 'Override model name for this run (API mode).' },
         concurrency: { type: 'integer', description: 'Parallel model requests 1-8.' },
@@ -134,7 +146,7 @@ function buildExtractTool(ctx, getCfg) {
         cache: { type: 'boolean', description: 'Reuse a cached extraction of the same PDF, model and parsing parameters instead of calling the model again (default true). Pass false to force a fresh extraction.' },
         wait: { type: 'boolean', description: 'true/false. false returns immediately and runs in background.' },
         figures: { type: 'boolean', description: 'Read data points from charts/figures via page rendering + a vision model (default: plugin config extractFigures). Set false to skip figure extraction.' },
-        overwrite: { type: 'boolean', description: 'Allow reusing an existing batchId with result.json.' },
+        overwrite: { type: 'boolean', description: 'Deprecated and ignored: every extraction now creates a new timestamp-named folder, so an existing batchId/result is never overwritten.' },
       },
     },
     output: { schema: EMPTY_SCHEMA, render: (_a, v) => renderExtractResult(v) },
@@ -142,6 +154,8 @@ function buildExtractTool(ctx, getCfg) {
     async execute(args = {}) {
       const base = getCfg();
       const cfg = { ...base };
+      let bid = '';
+      let batchDir = '';
       try {
         if (args.figures !== undefined) cfg.extractFigures = args.figures === true;
         if (args.backend) cfg.llmBackend = String(args.backend);
@@ -150,12 +164,8 @@ function buildExtractTool(ctx, getCfg) {
         if (args.docConcurrency !== undefined) cfg.docConcurrency = Math.max(1, Math.min(8, Number(args.docConcurrency) || 2));
         if (args.limit !== undefined && args.limit !== null && args.limit !== '') cfg.maxDocs = Math.max(0, Number(args.limit) || 0);
         const outputDir = path.resolve(args.outputDir ? String(args.outputDir) : cfg.outputDir);
-        const bid = args.batchId && /^[A-Za-z0-9._-]+$/.test(String(args.batchId)) ? String(args.batchId) : batchId();
-        const batchDir = path.join(outputDir, bid);
-        if (fs.existsSync(path.join(batchDir, 'result.json')) && args.overwrite !== true) {
-          return { error: `批次 ${bid} 已存在（${batchDir}）。换一个 batchId，或传 overwrite=true。`, batchId: bid, batchDir };
-        }
-        fs.mkdirSync(path.join(batchDir, 'docs'), { recursive: true });
+        const startedDate = new Date();
+        bid = args.batchId && /^[A-Za-z0-9._-]+$/.test(String(args.batchId)) ? String(args.batchId) : batchId(startedDate);
         const log = makeLogger();
         const llm = createLlm(ctx, cfg, log);
         const runArgs = {
@@ -171,12 +181,16 @@ function buildExtractTool(ctx, getCfg) {
           _llm: llm,
         };
         if (!cfg.apiKey && !process.env.DEEPSEEK_API_KEY && cfg.llmBackend === 'api') {
-          return { error: 'llmBackend=api 但未配置 DeepSeek API Key（在插件设置里填写 apiKey，或设置环境变量 DEEPSEEK_API_KEY，或 backend=harness）。', batchId: bid, batchDir };
+          return { error: 'llmBackend=api 但未配置 DeepSeek API Key（在插件设置里填写 apiKey，或设置环境变量 DEEPSEEK_API_KEY，或 backend=harness）。', batchId: bid };
         }
-        const promise = runExtraction({ cfg, args: runArgs, log, batchOverride: bid })
-          .then((res) => { activeRuns.delete(bid); return res; })
+        // v0.11.1: reserve a fresh extraction-time folder for every run. batchId is only a logical
+        // label, so reusing the same batchId (or overwrite=true) never reopens or overwrites old output.
+        batchDir = reserveExtractionDir(outputDir, startedDate);
+        const runKey = path.resolve(batchDir);
+        const promise = runExtraction({ cfg, args: runArgs, log, batchOverride: bid, batchDirOverride: batchDir })
+          .then((res) => { activeRuns.delete(runKey); return res; })
           .catch((err) => {
-            activeRuns.delete(bid);
+            activeRuns.delete(runKey);
             const msg = String(err?.message || err);
             try {
               writeJsonAtomic(path.join(batchDir, 'progress.json'), {
@@ -186,7 +200,7 @@ function buildExtractTool(ctx, getCfg) {
             log(`批次 ${bid} 失败: ${msg}`, 'error');
             throw err;
           });
-        activeRuns.set(bid, promise);
+        activeRuns.set(runKey, promise);
         promise.catch(() => { /* handled by await or background */ });
         if (args.wait === false) {
           return {
@@ -204,11 +218,11 @@ function buildExtractTool(ctx, getCfg) {
           enabledMetrics: res.config?.enabledMetrics || [...cfg.enabledMetrics],
           enabledFormulationAspects: res.config?.enabledFormulationAspects || [...cfg.enabledFormulationAspects],
           counts: res.counts, llm: res.llm, errors: res.errors || [], cache: res.cache || null,
-          files: batchFilesSummary(batchDir),
+          files: batchFilesSummary(batchDir, res.batchId || bid),
           summary: { docs: (res.docs || []).length, samples: res.samples?.length ?? 0, observations: res.observations?.length ?? 0 },
         };
       } catch (err) {
-        return { error: String(err?.message || err), batchId: bid, batchDir };
+        return { error: String(err?.message || err), batchId: bid, batchDir: batchDir || undefined };
       }
     },
   };
@@ -219,7 +233,7 @@ const activeRuns = new Map();
 function buildStatusTool(getCfg) {
   return {
     name: 'psa_status',
-    description: 'Show extraction progress/result for a batch, or list recent batches. Args: batch (batch id / "latest" / absolute batch dir), outputDir.',
+    description: 'Show extraction progress/result for a batch, or list recent batches. Each run is stored in a YYYYMMDD-HHMMSS folder; batch accepts the logical batch id, a timestamp folder name, "latest", or a batch directory path. Args: batch, outputDir.',
     parameters: {
       type: 'object',
       properties: {
@@ -241,7 +255,11 @@ function buildStatusTool(getCfg) {
       if (v.files) L.push(`文件: ${v.files.xlsx} | ${v.files.observations}`);
       if (v.recent?.length) {
         L.push('最近批次:');
-        for (const r of v.recent) L.push(`  ${r.batchId}  ${r.status || '?'}  样品 ${r.samples ?? '?'} / 观测 ${r.observations ?? '?'}  ${r.updatedAt || ''}`);
+        for (const r of v.recent) {
+          const folder = r.batchDir ? path.basename(r.batchDir) : '';
+          const where = folder && folder !== r.batchId ? ` [${folder}]` : '';
+          L.push(`  ${r.batchId}${where}  ${r.status || '?'}  样品 ${r.samples ?? '?'} / 观测 ${r.observations ?? '?'}  ${r.updatedAt || ''}`);
+        }
       }
       return renderText(L);
     } },
@@ -252,14 +270,13 @@ function buildStatusTool(getCfg) {
         const outputDir = path.resolve(args.outputDir ? String(args.outputDir) : cfg.outputDir);
         const batchDir = resolveBatchDir(outputDir, args.batch || 'latest');
         const progress = readProgress(batchDir);
-        const bid = progress?.batchId || path.basename(batchDir);
         const resultFile = path.join(batchDir, 'result.json');
         let result = null;
         if (fs.existsSync(resultFile)) {
           try {
             const r = JSON.parse(fs.readFileSync(resultFile, 'utf8'));
             result = {
-              status: r.status || '', docs: r.docs?.length ?? 0, samples: r.samples?.length ?? 0,
+              batchId: r.batchId || '', status: r.status || '', docs: r.docs?.length ?? 0, samples: r.samples?.length ?? 0,
               components: r.components?.length ?? r.samples?.reduce?.((n, s) => n + (Number(s.component_count) || 0), 0) ?? 0,
               processSteps: Array.isArray(r.processSteps) ? r.processSteps.length : (r.samples || []).reduce((n, s) => n + (Array.isArray(s.process_steps) ? s.process_steps.length : 0), 0),
               formulationContext: Array.isArray(r.formulationContext) ? r.formulationContext.length : (r.samples || []).reduce((n, s) => n + (Array.isArray(s.formulation_context) ? s.formulation_context.length : 0), 0),
@@ -274,6 +291,7 @@ function buildStatusTool(getCfg) {
             };
           } catch (err) { result = { error: String(err?.message || err) }; }
         }
+        const bid = progress?.batchId || result?.batchId || path.basename(batchDir);
         const recent = findBatchDirs(outputDir).slice(0, 10).map((d) => {
           let r = null;
           try { r = JSON.parse(fs.readFileSync(path.join(d, 'result.json'), 'utf8')); } catch { /* ignore */ }
@@ -281,13 +299,14 @@ function buildStatusTool(getCfg) {
           try { p = JSON.parse(fs.readFileSync(path.join(d, 'progress.json'), 'utf8')); } catch { /* ignore */ }
           return {
             batchId: r?.batchId || p?.batchId || path.basename(d),
+            batchDir: d,
             status: p?.status || r?.status || '',
             samples: r?.samples?.length ?? null,
             observations: r?.observations?.length ?? null,
             updatedAt: p?.updatedAt || r?.finishedAt || '',
           };
         });
-        return { batchId: bid, batchDir, running: activeRuns.has(bid), progress, result, recent, files: batchFilesSummary(batchDir) };
+        return { batchId: bid, batchDir, running: activeRuns.has(path.resolve(batchDir)), progress, result, recent, files: batchFilesSummary(batchDir, bid) };
       } catch (err) {
         return { error: String(err?.message || err) };
       }
@@ -416,7 +435,7 @@ function buildExportTool(getCfg) {
     },
     output: { schema: EMPTY_SCHEMA, render: (_a, v) => {
       if (v.error) return renderText(`psa_export: ${v.error}`);
-      return renderText(`已重新导出 ${v.batchId}: 样品 ${v.counts?.samples ?? 0}，配方组分 ${v.counts?.components ?? 0}，工艺步骤 ${v.counts?.processSteps ?? 0}，配方上下文 ${v.counts?.formulationContext ?? 0}，观测 ${v.counts?.observations ?? 0}，测试条件 ${v.counts?.testConditions ?? 0}，探针条件 ${v.counts?.probeConditions ?? 0}\n${Object.values(v.files || {}).join('\n')}`);
+      return renderText(`已重新导出 ${v.batchId}: 样品 ${v.counts?.samples ?? 0}，配方组分 ${v.counts?.components ?? 0}（已归一化 ${v.counts?.normalizedComponents ?? 0}），工艺步骤 ${v.counts?.processSteps ?? 0}，配方上下文 ${v.counts?.formulationContext ?? 0}，观测 ${v.counts?.observations ?? 0}，测试条件 ${v.counts?.testConditions ?? 0}，探针条件 ${v.counts?.probeConditions ?? 0}\n${Object.values(v.files || {}).join('\n')}`);
     } },
     timeoutMs: 120000,
     async execute(args = {}) {
@@ -430,7 +449,8 @@ function buildExportTool(getCfg) {
         r.files = files;
         r.counts = counts;
         writeJsonAtomic(file, r);
-        return { batchId: r.batchId || path.basename(batchDir), batchDir, counts, files: batchFilesSummary(batchDir) };
+        const rid = r.batchId || path.basename(batchDir);
+        return { batchId: rid, batchDir, counts, files: batchFilesSummary(batchDir, rid) };
       } catch (err) {
         return { error: String(err?.message || err) };
       }
@@ -441,7 +461,7 @@ function buildExportTool(getCfg) {
 function buildDatasetTool(getCfg) {
   return {
     name: 'psa_dataset',
-    description: 'Build a cross-batch, leakage-aware ML-ready dataset from completed extraction batches under outputDir. Selects the latest successful extraction per document identity, deduplicates, assigns stable content-hash IDs (doc_uid/sample_uid/obs_uid/group_id, plus component_uid/step_uid/context_uid) and splits whole connected groups (same document, or documents sharing an identical structured formulation signature) into train/val/test so no document/sample/recipe leaks across splits. Writes schema 1.1 files: dataset.csv, train.csv, val.csv, test.csv, samples.csv, components.csv, process_steps.csv (sample-level process steps with numeric fields and evidence), formulation_context.csv (sample-level formulation properties/state with numeric fields and evidence), documents.csv, splits.csv, schema.json, manifest.json and dataset_report.md into outDir (default <outputDir>/ml_dataset). Process-step and context tables carry sample_uid/doc_uid/group_id/split and join to samples/dataset on sample_uid. Does not modify any batch or gold library. Keeps experimental figure-read values (is_estimated=true, quality_flag=figure_read) and excludes only paper model predictions by default. Args: outputDir, outDir, batches[] (optional batch ids), seed (default 42), trainRatio/valRatio/testRatio (default 0.8/0.1/0.1), includeEstimated (default false; true also includes paper model predictions/theory).',
+    description: 'Build a cross-batch, leakage-aware ML-ready dataset from completed extraction batches under outputDir. Selects the latest successful extraction per document identity, deduplicates, assigns stable content-hash IDs (doc_uid/sample_uid/obs_uid/group_id, plus component_uid/step_uid/context_uid) and splits whole connected groups (same document, or documents sharing an identical structured formulation signature) into train/val/test so no document/sample/recipe leaks across splits. Writes schema 1.2 files: dataset.csv, train.csv, val.csv, test.csv, samples.csv, components.csv, process_steps.csv (sample-level process steps with numeric fields and evidence), formulation_context.csv (sample-level formulation properties/state with numeric fields and evidence), documents.csv, splits.csv, schema.json, manifest.json and dataset_report.md into outDir (default <outputDir>/ml_dataset). v0.11.0 adds derived formulation-component normalization columns to components.csv and samples.components_json: normalized_fraction, normalization_type, normalization_group, normalization_status, normalization_note (same-sample, same additive unit family and same basis groups; raw amounts preserved; not_normalizable rows have empty fraction; old batches are normalized deterministically in memory without modifying source batches). Process-step and context tables carry sample_uid/doc_uid/group_id/split and join to samples/dataset on sample_uid. Does not modify any batch or gold library. Keeps experimental figure-read values (is_estimated=true, quality_flag=figure_read) and excludes only paper model predictions by default. Args: outputDir, outDir, batches[] (optional batch ids), seed (default 42), trainRatio/valRatio/testRatio (default 0.8/0.1/0.1), includeEstimated (default false; true also includes paper model predictions/theory).',
     parameters: {
       type: 'object',
       properties: {
@@ -534,10 +554,11 @@ function buildAuditTool(getCfg) {
         r.files = files;
         r.counts = counts;
         writeJsonAtomic(file, r);
+        const rid = r.batchId || path.basename(batchDir);
         return {
-          batchId: r.batchId || path.basename(batchDir), batchDir, audit: r.audit,
+          batchId: rid, batchDir, audit: r.audit,
           documentsInBatch: docsInBatch, pagesRechecked: pagesByDoc.size, notes,
-          counts, files: batchFilesSummary(batchDir),
+          counts, files: batchFilesSummary(batchDir, rid),
         };
       } catch (err) {
         return { error: String(err?.message || err) };
@@ -549,7 +570,7 @@ function buildAuditTool(getCfg) {
 function buildSchemaTool(getCfg) {
   return {
   name: 'psa_schema',
-  description: 'Show the PSA extraction data dictionary (v0.10.0 rolling-ball tack: rolling_ball_tack distance in mm, rolling_ball_number ordinal grade, rolling_ball test conditions): property ontology (names, canonical units, descriptions), sample/observation/document columns, structured formulation component columns and roles, structured process-step schema (types, numeric fields and units), formulation-context schema (properties, units), unified test-condition schema (test types, columns, units, derived-field markers), probe test-condition schema, current extraction scopes (enabledMetrics and enabledFormulationAspects), evidence-audit schema (v0.9.0: evidence_ledger.csv columns, gates pass/pass_with_warnings/review_required, bases, numeric literal check and its limits), ML dataset (schema 1.1) columns/ID/split conventions including process_steps and formulation_context tables, batch output files, and backtest matching rules.',
+  description: 'Show the PSA extraction data dictionary (v0.11.1 extraction-time folders, v0.11.0 formulation-component normalization, v0.10.0 rolling-ball tack): property ontology (names, canonical units, descriptions), sample/observation/document columns, structured formulation component columns and roles including derived normalization columns/statuses/rules, structured process-step schema (types, numeric fields and units), formulation-context schema (properties, units), unified test-condition schema (test types, columns, units, derived-field markers), probe test-condition schema, current extraction scopes (enabledMetrics and enabledFormulationAspects), evidence-audit schema (v0.9.0: evidence_ledger.csv columns, gates pass/pass_with_warnings/review_required, bases, numeric literal check and its limits), ML dataset (schema 1.2) columns/ID/split conventions including process_steps, formulation_context and normalized components, batch output files and extraction-time output layout, and backtest matching rules.',
   parameters: { type: 'object', properties: {} },
   output: { schema: EMPTY_SCHEMA, render: (_a, v) => renderText([
     `核心性能指标本体（${v.properties?.length || 0} 个，新抽取仅输出以下指标）与输出字段说明：`,
@@ -557,6 +578,7 @@ function buildSchemaTool(getCfg) {
     '',
     `样品表列: ${(v.sampleColumns || []).join(', ')}`,
     `配方组分表列: ${(v.componentColumns || []).join(', ')}（role 枚举: ${(v.componentRoles || []).join(', ')}）`,
+    `配方组分归一化派生列: ${(v.componentNormalization?.columns || []).join(', ')}；状态枚举: ${(v.componentNormalization?.statuses || []).join(' / ')}；规则: ${v.componentNormalization?.rules || ''}`,
     `工艺步骤表列（process_steps，按 batch_id+sample_id 关联样品）: ${(v.processStepColumns || []).join(', ')}`,
     `工艺步骤 step_type 枚举: ${(v.processStepTypes || []).join(', ')}；数值字段规范单位: ${Object.entries(v.processStepUnits || {}).map(([k, x]) => `${k}=${x || '无量纲/文本'}`).join(', ')}`,
     `配方上下文表列（formulation_context，按 batch_id+sample_id 关联样品）: ${(v.formulationContextColumns || []).join(', ')}`,
@@ -587,6 +609,11 @@ function buildSchemaTool(getCfg) {
       sampleColumns: SAMPLE_COLUMNS,
       componentColumns: COMPONENT_COLUMNS,
       componentRoles: COMPONENT_ROLES,
+      componentNormalization: {
+        columns: COMPONENT_NORMALIZATION_COLUMNS,
+        statuses: ['complete', 'partial', 'not_normalizable'],
+        rules: '按同一样品、同一计量单位族（wt%/mol%/vol%/%/ratio/phr/phm/parts 各自独立；mass、volume、mole 各自族内换算）且同一规范化 basis 分组；整组有限非负、成员≥2、合计>0 时 normalized_fraction=组内换算量/组内合计（0–1，组内和=1）；原始 amount_value/amount_text/unit/basis 保留。complete=该组覆盖样品全部结构化组分；partial=仅归一其中一组，样品还有其他组分未纳入；not_normalizable=未归一（占比留空，原因见 normalization_note），包括缺量、负值、零合计、单组分、空/非组成单位。不跨族/基准；当量(eq)等非组成单位不归一，ratio 仅在自身 ratio 组内计算相对份额，不与质量/摩尔/百分比混合；不补造缺失、不强制补足100%；归一化占比不改变观测、回测或配方分组。',
+      },
       processStepColumns: PROCESS_STEP_COLUMNS,
       processStepTypes: PROCESS_STEP_TYPES,
       processStepUnits: Object.fromEntries(PROCESS_NUMERIC_FIELDS.map((f) => [f, PROCESS_STEP_UNITS[f] || ''])),
@@ -651,12 +678,12 @@ function buildSchemaTool(getCfg) {
         '非物理负值金标准（Mn/Mw/PDI/Gp/Gpp/剥离/初粘/时间等 < 0）剔除出有效分母；tg/td 等负温度保留',
         '样品标签不可直接比对（金标准为内部编号 001-1 等）；样品级命中经“命中观测→金标准 sample_id”间接统计',
         '样品编号为批次内短号：F001… 为配方抽取建立的样品，U001… 为仅由观测标签自动补建的样品；跨批次可能重复，须与 batch_id 联合使用',
-        '配方组分为长表（一行一个组分），按 batch_id + sample_id 关联 samples；amount_value 仅在原文为单一明确数值时填写，范围/比例/未报告为空并保留 amount_text，不做归一化或补 100%',
+        '配方组分为长表（一行一个组分），按 batch_id + sample_id 关联 samples；原始 amount_value 仅在原文为单一明确数值时填写，范围/比例/未报告为空并保留 amount_text，原始用量不改、不补造、不强制补足100%。派生 normalized_fraction 仅对同一样品+同一计量单位族+同一 basis 的组归一为 0–1（组内合计为1）；normalization_status=complete（覆盖全部结构化组分）/partial（仅覆盖一组）/not_normalizable（normalized_fraction 为空，原因见 normalization_note）；归一化列不参与配方指纹与 component_uid，不改变观测值或回测',
         '结构化工艺步骤（process_steps）与配方上下文（formulation_context）是样品级长表：批次内通过 batch_id+sample_id 关联 samples，ML 数据集中通过 sample_uid 关联 samples/dataset（并带 group_id/split）；一条一步/一条一属性，不做步骤合并或跨样品补全；数值仅原文明确报告且单位可规范化时填写，否则留空，原文 value_text/operation 与 evidence_quote/evidence_page/evidence_verified 保留；它们不改变性能观测主值、不替代结构化配方组分、不进入回测匹配',
         '性能关联顺序：exact（规范化标签相等）→ alias（无歧义的代码别名）→ llm_matched（模型按配方/工艺/上下文确认）→ auto_created（保留原标签并另建 U 样品）；observations.sample_label_original 保留原始标签',
         '配方条件范围（enabledFormulationAspects）：components / process_steps / formulation_context 可独立启停，默认三项全开，空数组合法（仅性能抽取）；关闭项不进提示、结果与缓存，样品标签/体系/测试条件/基材仍保留；不改写已有批次与 ML 数据集',
       ],
-      outputLayout: 'outputDir/<batchId>/ 下: samples.csv, components.csv, process_steps.csv, formulation_context.csv, observations.csv, test_conditions.csv, probe_conditions.csv, documents.csv, PSA_<batch>.xlsx（含「工艺步骤」「配方上下文」表）, PSA_<batch>.sqlite（含 process_steps / formulation_context 表）, extraction_report.md, result.json, progress.json, docs/<doc>.json；回测追加 backtest_report.json/.md, backtest_matches.csv；跨批次数据集在 outputDir/ml_dataset/（或 outDir）: dataset.csv, train.csv, val.csv, test.csv, samples.csv, components.csv, process_steps.csv, formulation_context.csv, documents.csv, splits.csv, schema.json, manifest.json, dataset_report.md',
+      outputLayout: '自 v0.11.1 起每次抽取在 outputDir 下新建独立时间目录 outputDir/<YYYYMMDD-HHMMSS>/（本地抽取开始时间；同秒冲突追加 -2、-3…），batchId 为逻辑批次号，不决定目录名，不复用/覆盖旧目录，旧版 outputDir/<batchId>/ 目录仍兼容读取。时间目录下: samples.csv, components.csv, process_steps.csv, formulation_context.csv, observations.csv, test_conditions.csv, probe_conditions.csv, documents.csv, PSA_<batchId>.xlsx（含「工艺步骤」「配方上下文」表）, PSA_<batchId>.sqlite（含 process_steps / formulation_context 表）, extraction_report.md, result.json, progress.json, docs/<doc>.json；回测追加 backtest_report.json/.md, backtest_matches.csv；跨批次数据集在 outputDir/ml_dataset/（或 outDir）: dataset.csv, train.csv, val.csv, test.csv, samples.csv, components.csv, process_steps.csv, formulation_context.csv, documents.csv, splits.csv, schema.json, manifest.json, dataset_report.md',
     };
   },
   };

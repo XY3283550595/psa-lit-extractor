@@ -197,7 +197,7 @@ test('client bundle registers a React card on plugins.bundle.config for this pac
   assert.ok(pkg.files.includes('client.js'));
   assert.deepEqual(pkg.dsh.client, { inject: [], platform: 'web', immediately: true });
   assert.equal(PLUGIN_VERSION, pkg.version);
-  assert.equal(BUILD_MARK, 'rolling-ball-v1');
+  assert.equal(BUILD_MARK, 'timestamped-extraction-folders-v1');
   let captured = null;
   const window = { __ModuleLoader__: { load(def) { captured = def; } } };
   vm.runInNewContext(fs.readFileSync(path.join(pluginRoot, 'client.js'), 'utf8'), { window, console });

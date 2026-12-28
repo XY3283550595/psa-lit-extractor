@@ -29,8 +29,8 @@ function csvObjects(file) {
 }
 
 test('rolling-ball: registry exposes two focused tack metrics and independent enable/disable scope', () => {
-  assert.equal(PLUGIN_VERSION, '0.10.0');
-  assert.equal(BUILD_MARK, 'rolling-ball-v1');
+  assert.equal(PLUGIN_VERSION, '0.11.1');
+  assert.equal(BUILD_MARK, 'timestamped-extraction-folders-v1');
   assert.equal(PROPERTIES.length, 9);
   assert.equal(ALL_METRICS.length, 9);
   assert.ok(ALL_METRICS.includes('rolling_ball_tack') && ALL_METRICS.includes('rolling_ball_number'));
@@ -369,8 +369,8 @@ test('rolling-ball: end-to-end batch, CSV/Excel/SQLite, audit and ML dataset pre
     assert.equal(result.audit.summary.byClaimType.test_condition?.total, 3);
     assert.equal(result.audit.summary.byClaimType.observation?.total, 3);
     const saved = JSON.parse(fs.readFileSync(path.join(outDir, BATCH_FILES.json), 'utf8'));
-    assert.equal(saved.pluginVersion, '0.10.0');
-    assert.equal(saved.buildMark, 'rolling-ball-v1');
+    assert.equal(saved.pluginVersion, PLUGIN_VERSION);
+    assert.equal(saved.buildMark, BUILD_MARK);
     assert.equal(saved.testConditions.length, 3);
     assert.equal(saved.testConditions[0].test_type, 'rolling_ball', JSON.stringify(saved.testConditions[0]));
     assert.match(fs.readFileSync(path.join(outDir, BATCH_FILES.report), 'utf8'), /0\.10\.0/);

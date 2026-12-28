@@ -17,7 +17,7 @@ function readPluginVersion() {
 }
 
 export const PLUGIN_VERSION = readPluginVersion();
-export const BUILD_MARK = 'rolling-ball-v1';
+export const BUILD_MARK = 'timestamped-extraction-folders-v1';
 
 export function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -31,6 +31,33 @@ export function fmtDate(date = new Date()) {
 export function batchId(date = new Date()) {
   const p = (n) => String(n).padStart(2, '0');
   return `NB-${date.getFullYear()}${p(date.getMonth() + 1)}${p(date.getDate())}-${p(date.getHours())}${p(date.getMinutes())}${p(date.getSeconds())}`;
+}
+
+// v0.11.1 output layout: every extraction run gets its own folder named after the local
+// extraction start time. The logical batch id (result.batchId) is independent of the folder name.
+export function extractionTimeName(date = new Date()) {
+  const p = (n) => String(n).padStart(2, '0');
+  return `${date.getFullYear()}${p(date.getMonth() + 1)}${p(date.getDate())}-${p(date.getHours())}${p(date.getMinutes())}${p(date.getSeconds())}`;
+}
+
+// Atomically reserve a fresh timestamp-named folder under outputDir. Two runs started in the
+// same second (or a pre-existing folder with the same stamp) get -2, -3, ... suffixes.
+export function reserveExtractionDir(outputDir, date = new Date()) {
+  const baseDir = path.resolve(String(outputDir || '.'));
+  fs.mkdirSync(baseDir, { recursive: true });
+  const stamp = extractionTimeName(date);
+  for (let seq = 1; seq <= 9999; seq++) {
+    const dir = path.join(baseDir, seq === 1 ? stamp : `${stamp}-${seq}`);
+    try {
+      fs.mkdirSync(dir);
+    } catch (err) {
+      if (err?.code === 'EEXIST') continue;
+      throw err;
+    }
+    fs.mkdirSync(path.join(dir, 'docs'), { recursive: true });
+    return dir;
+  }
+  throw new Error(`无法在 ${baseDir} 下为抽取时间 ${stamp} 创建独立目录`);
 }
 
 export function makeLogger(onLog) {

@@ -4,7 +4,7 @@ import path from 'node:path';
 import { toCsv, fmtDate, makeLogger } from './util.js';
 import { buildXlsx } from './xlsx.js';
 import { PROBE_CONDITION_COLUMNS, isProbeProperty, probeConditionRow } from './probe.js';
-import { COMPONENT_COLUMNS } from './formulation.js';
+import { COMPONENT_COLUMNS, applyFormulationNormalization } from './formulation.js';
 import { TEST_CONDITION_COLUMNS, TEST_CONDITION_NUMERIC_COLUMNS, testConditionRow } from './conditions.js';
 import {
   auditBatch, compactAudit, buildAuditMarkdown, EVIDENCE_LEDGER_COLUMNS,
@@ -115,6 +115,37 @@ function formulationContextRows(result) {
   return (result.formulationContext ?? []).map((r) => ({ ...r, batch_id: result.batchId }));
 }
 
+function normalizedComponentRows(result, samples) {
+  const raw = (result.components ?? []).map((c) => ({ ...c, batch_id: result.batchId }));
+  const bySample = new Map();
+  raw.forEach((c, i) => {
+    const key = c.sample_id;
+    if (!bySample.has(key)) bySample.set(key, []);
+    bySample.get(key).push(i);
+  });
+  const out = new Array(raw.length);
+  const bySampleOut = new Map();
+  for (const [sampleId, indices] of bySample) {
+    const sorted = [...indices].sort((a, b) => (Number(raw[a].component_index) || 0) - (Number(raw[b].component_index) || 0) || a - b);
+    const normalized = applyFormulationNormalization(sorted.map((i) => raw[i]), sampleId || '');
+    sorted.forEach((origIdx, k) => {
+      const row = { ...raw[origIdx], ...normalized[k], batch_id: result.batchId };
+      out[origIdx] = row;
+      if (!bySampleOut.has(sampleId)) bySampleOut.set(sampleId, []);
+      bySampleOut.get(sampleId).push(row);
+    });
+  }
+  for (const s of samples) {
+    const list = bySampleOut.get(s.sample_id);
+    if (!list || !list.length) continue;
+    s.components_json = JSON.stringify(list.map((r) => {
+      const { batch_id, sample_id, component_index, ...comp } = r;
+      return comp;
+    }));
+  }
+  return out;
+}
+
 // Unified test_conditions rows, 1:1 with observations. New batches already carry them from
 // assignIds (which still has the nested probe/test_condition objects); legacy batches get only
 // the fields that are safely derivable from flat observation columns / probe_conditions.
@@ -186,7 +217,9 @@ function writeSqlite(file, batch, samples, observations, documents, probeConditi
       db.exec(`CREATE TABLE test_conditions (${tcSql})`);
       db.exec(`CREATE TABLE components (
         batch_id TEXT, sample_id TEXT, component_index INTEGER, name TEXT, role TEXT, amount_value REAL,
-        amount_text TEXT, unit TEXT, basis TEXT, note TEXT, PRIMARY KEY (sample_id, component_index)
+        amount_text TEXT, unit TEXT, basis TEXT, note TEXT,
+        normalized_fraction REAL, normalization_type TEXT, normalization_group TEXT,
+        normalization_status TEXT, normalization_note TEXT, PRIMARY KEY (sample_id, component_index)
       )`);
       const psSql = PROCESS_STEP_COLUMNS.map((c) => {
         if (c === 'step_index' || c === 'evidence_verified') return `${c} INTEGER`;
@@ -273,6 +306,11 @@ export function buildMarkdownReport(result) {
   lines.push(`| 失败 | ${docs.filter((d) => d.status === 'failed').length} |`);
   lines.push(`| 样品（配方）记录 | ${(result.samples ?? []).length} |`);
   lines.push(`| 结构化配方组分记录 | ${(result.components ?? []).length} |`);
+  const compRows = result.components ?? [];
+  const normalizedCompCount = compRows.filter((c) => c.normalization_status === 'complete' || c.normalization_status === 'partial').length;
+  const completeGroups = new Set(compRows.filter((c) => c.normalization_status === 'complete').map((c) => c.normalization_group)).size;
+  const partialGroups = new Set(compRows.filter((c) => c.normalization_status === 'partial').map((c) => c.normalization_group)).size;
+  lines.push(`| 已归一化组分记录 | ${normalizedCompCount} / ${compRows.length}（complete 组 ${completeGroups}，partial 组 ${partialGroups}） |`);
   lines.push(`| 有结构化组分的样品 | ${(result.samples ?? []).filter((s) => Number(s.component_count) > 0).length} / ${(result.samples ?? []).length} |`);
   const psteps = result.processSteps ?? [];
   const fctx = result.formulationContext ?? [];
@@ -332,7 +370,7 @@ export function buildMarkdownReport(result) {
   lines.push('- `test_conditions` 是按测试类型组织的统一条件长表（test_type：probe_tack / loop_tack / rolling_ball / peel / static_shear），与 `observations.observation_id` 一对一。探针初粘的条件从 `probe_conditions` 投影，仍保留该原子表；环形初粘、滚球初粘、剥离、持粘记录各自的实验条件与 `condition_evidence_verified`。未报告留空，不填默认值；条件不改变主观测值。');
   lines.push('- 通用条件单位已程序化换算：温度 °C、湿度 %、角度 °、速度 mm/s、时间 s、尺寸 mm / mm²、静态持粘载荷 N。原文以质量表示的持黏载荷会标记 `static_shear_load_source=reported_mass_as_load`；搭接面积优先原文值，缺失时仅由搭接宽×长派生并标记 `lap_joint_area_source=derived_width_x_length`。这些条件是解释协变量，不是性能主值。');
   lines.push('- 样品编号简化为批次内短号：`F001、F002…` 是由配方抽取建立的样品，`U001、U002…` 是配方未列出、仅由性能观测标签自动补建的样品；编号不携带日期或批次，跨批次可能重复，必须与 `batch_id` 联合使用。');
-  lines.push('- `samples.components_json` 与 `components.csv` 保存结构化配方组分（name、role、amount_value、amount_text、unit、basis、note）；`component_count` 为组分数。`amount_value` 仅在原文为单一明确数值时填写，范围/比例/未报告保持空值并保留 `amount_text`，不做归一化或补 100%。');
+  lines.push('- `samples.components_json` 与 `components.csv` 保存结构化配方组分（name、role、amount_value、amount_text、unit、basis、note）；`component_count` 为组分数。`amount_value` 仅在原文为单一明确数值时填写，范围/比例/未报告保持空值并保留 `amount_text`。v0.11.0 起新增派生归一化列：`normalized_fraction` 为同计量族且同 basis 的数值组分占组内合计的比例（0–1，组内和为 1），`normalization_type` 标明归一类型（如 wt_percent_share / mass_fraction），`normalization_group` 为样品内候选组 ID。`normalization_status=complete` 表示该组覆盖样品全部结构化组分；`partial` 表示只归一其中一组、样品还有其他组分未纳入；`not_normalizable` 表示未归一，原因见 `normalization_note`。原始 amount_value/amount_text/unit/basis 不改；不跨单位族或 basis，不对缺量/负值/零合计归一，不补造缺失用量或强行补足 100%。归一化占比是描述性派生特征，不替代原文配方，也不等于物料平衡或配方完整性的证明。');
   lines.push('- `process_steps.csv` / 「工艺步骤」sheet / SQLite `process_steps` 表保存结构化工艺步骤长表（一行一步，按 `step_index` 排序）：`step_type` 使用受控类型（polymerization / mixing / neutralization / emulsification / coating / drying / curing / aging / post_treatment / other / unknown），`operation` 为该步的简短描述，并带温度 °C、时间 s、升温速率 °C/min、压力 kPa、相对湿度 %、UV 剂量 mJ/cm²、UV 波长 nm、涂布速度 m/min、涂布厚度 µm 等数值列及 `atmosphere`。数值仅在原文明确报告时填写并换算为规范单位，否则留空（null/空白），未报告不等于 0；`evidence_quote` / `evidence_page` 为该步的逐字原文证据及核验后的页码，`evidence_verified` 仅表示该片段能否在文档文本层匹配。同一文本块的多个步骤按数组顺序保留，跨文本块的同内容步骤去重。');
   lines.push('- `formulation_context.csv` / 「配方上下文」sheet / SQLite `formulation_context` 表保存除配方组分和工艺步骤之外的配方状态/特性长表（一行一个 property）：固含量 solids_content（wt%）、粘度 viscosity（mPa·s）、pH（无量纲文本/数值）、外观 appearance（文本）、密度 density（g/cm3）、混配比 mixing_ratio（文本）、中和度 neutralization_degree（%）、分子量 molecular_weight（g/mol）、酸值 acid_value / 羟值 hydroxyl_value（mg KOH/g）、玻璃化转变温度 glass_transition_temperature_C（°C）及 other。`value_text` 始终保留原文简明值；`value_numeric` 仅在原文为单一明确数值且单位可规范化时填写，范围/文字/未知单位时留空；`unit` 为规范化单位，`basis` 为原文给出的计量或测量依据；`evidence_quote` / `evidence_page` / `evidence_verified` 为逐字证据与核验结果。配方上下文不重复组分用量、工艺步骤或测试条件。');
   lines.push('- 旧批次（v0.7.0 及更早）没有工艺步骤/配方上下文字段：`process_steps.csv`、`formulation_context.csv` 只有表头，样品表中对应计数为 0；不会从自由文本反向猜测或补造结构。');
@@ -359,9 +397,12 @@ export function writeBatchFiles(batchDir, result, log = makeLogger(), opts = {})
   const observations = observationRows(result);
   const probeConditions = probeConditionRows(result);
   const testConditions = deriveTestConditionRows(result);
-  const components = (result.components ?? []).map((c) => ({ ...c, batch_id: result.batchId }));
+  const components = normalizedComponentRows(result, samples);
   const processSteps = processStepRows(result);
   const formulationContext = formulationContextRows(result);
+  const normalizedCompCount = components.filter((c) => c.normalization_status === 'complete' || c.normalization_status === 'partial').length;
+  const completeGroups = new Set(components.filter((c) => c.normalization_status === 'complete').map((c) => c.normalization_group)).size;
+  const partialGroups = new Set(components.filter((c) => c.normalization_status === 'partial').map((c) => c.normalization_group)).size;
   const documents = (result.docs ?? []).map((d) => docToRow(d, result.batchId, result.pluginVersion || ''));
   result.samples = samples;
   result.observations = observations;
@@ -437,7 +478,9 @@ export function writeBatchFiles(batchDir, result, log = makeLogger(), opts = {})
     ['探针条件派生', '仅平头圆柱且直径已知：A=πd²/4；标记 derived_flat_probe 的 contact_force_N 或 contact_pressure_kPa 为程序按名义面积派生；球形/未知形状不派生。probe_condition_verified 仅表示条件证据文本是否在该文档中匹配。'],
     ['通用测试条件', 'test_conditions.csv / 测试条件 sheet / SQLite test_conditions 表与 observations.observation_id 一对一；按 test_type（probe_tack / loop_tack / rolling_ball / peel / static_shear）组织专有名词列。探针初粘条件自 probe_conditions 投影并保留原表；其余类型记录各自条件，不改变主观测值。'],
     ['通用条件单位与派生', '温度°C、湿度%、速度mm/s、时间s、尺寸mm/mm²、载荷N；质量表示的持粘载荷标记 reported_mass_as_load；搭接面积优先原文值，缺失时仅由宽×长派生并标记 derived_width_x_length。未报告留空，不填默认值。condition_evidence_verified 仅表示条件证据能否在该文档匹配。'],
-    ['配方组分', 'components.csv / 配方组分 sheet / SQLite components 表为长表，一行一个组分；amount_value 仅在单一明确数值时填写，amount_text 保留原文表达式；不做归一化或补 100%。'],
+    ['配方组分', 'components.csv / 配方组分 sheet / SQLite components 表为长表，一行一个组分；amount_value 仅在单一明确数值时填写，amount_text 保留原文表达式；原始 amount_value/amount_text/unit/basis 保留且不改，不补造缺失用量、不强制补足 100%；派生归一化见下行。'],
+    ['配方组分归一化', `已归一化 ${normalizedCompCount} / ${components.length} 条（complete 组 ${completeGroups}，partial 组 ${partialGroups}）。normalized_fraction 只在同一样品、同一计量单位族且同一 basis 的组内计算（组内合计为 1，范围 0–1）；原始 amount_value/unit/basis 保留，单位换算仅用于组内占比。`],
+    ['配方组分归一化状态', 'complete=该组覆盖样品全部结构化组分；partial=只归一该组，样品另有组分未纳入（其他单位族/基准或未定量）；not_normalizable=未归一，normalized_fraction 留空，原因见 normalization_note。不跨单位族或 basis，不把当量(eq)等非组成单位归一；ratio 仅在自身 ratio 组内计算相对份额，不与质量/摩尔/百分比混合；不对缺量/负值/零合计归一，不补造缺失值，也不强行补足 100%。归一化是描述性派生特征，不等于物料平衡或配方完整性得到证实。'],
     ['工艺步骤', 'process_steps.csv / 工艺步骤 sheet / SQLite process_steps 表：一行一步，按样品 step_index 排序；step_type 受控；数值列单位固定为 °C、s、°C/min、kPa、%、mJ/cm²、nm、m/min、µm，仅原文明确报告时填写并换算，否则留空；未报告≠0。evidence_quote/evidence_page 为逐字证据与核验页码，evidence_verified 仅表示能否在文本层匹配。'],
     ['配方上下文', 'formulation_context.csv / 配方上下文 sheet / SQLite formulation_context 表：一行一个配方状态/特性，受控 property 与规范单位（wt%、mPa·s、无量纲、g/cm3、%、g/mol、mg KOH/g、°C；外观/混配比/other 为文本）。value_numeric 仅在单一明确数值且单位可规范化时填写，否则留空并保留 value_text；basis 为原文依据；不重复组分/步骤/测试条件，不从自由文本猜造。条目带 evidence_quote/evidence_page/evidence_verified。'],
     ['样品与性能关联', 'exact=规范化标签精确匹配；alias=代码别名唯一匹配；llm_matched=模型按配方/工艺/上下文对齐；auto_created=未能确认，保留原标签并另建 U 开头样品。observations.sample_label_original 保留原标签。'],
@@ -481,7 +524,11 @@ export function writeBatchFiles(batchDir, result, log = makeLogger(), opts = {})
   return {
     files,
     counts: {
-      documents: documents.length, samples: samples.length, components: components.length, observations: observations.length,
+      documents: documents.length, samples: samples.length, components: components.length,
+      normalizedComponents: components.filter((c) => c.normalization_status === 'complete' || c.normalization_status === 'partial').length,
+      completeNormalizationGroups: new Set(components.filter((c) => c.normalization_status === 'complete').map((c) => c.normalization_group)).size,
+      partialNormalizationGroups: new Set(components.filter((c) => c.normalization_status === 'partial').map((c) => c.normalization_group)).size,
+      observations: observations.length,
       processSteps: processSteps.length, verifiedProcessSteps: processSteps.filter((p) => p.evidence_verified === true).length,
       formulationContext: formulationContext.length, verifiedFormulationContext: formulationContext.filter((c) => c.evidence_verified === true).length,
       probeObservations: observations.filter((o) => isProbeProperty(o.property)).length, probeConditions: probeConditions.length,

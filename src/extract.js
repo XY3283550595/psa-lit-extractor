@@ -6,7 +6,7 @@ import { readPdfPages, guessDoi, guessYear } from './pdf.js';
 import { readZoteroItems, listPdfs } from './zotero.js';
 import { activeProperty, parseRollingBallGrade, standardizeValue, PROPERTY_MAP, propertyFamily, normalizeUnitString, inferDimension } from './ontology.js';
 import {
-  cleanText, parseJsonLoose, verifyEvidence, roundSig, normLabel, batchId, fmtDate,
+  cleanText, parseJsonLoose, verifyEvidence, roundSig, normLabel, batchId, fmtDate, reserveExtractionDir,
   makeLogger, mapLimit, safeFileName, resolveSpecimenWidth, loopTackWidthClues,
   PLUGIN_VERSION, BUILD_MARK,
 } from './util.js';
@@ -24,7 +24,7 @@ import {
 import {
   normalizeTestCondition, verifyTestConditionEvidence, testConditionKey, testConditionRow,
 } from './conditions.js';
-import { normalizeComponents, mergeComponents, resolveSampleLabel } from './formulation.js';
+import { normalizeComponents, mergeComponents, resolveSampleLabel, applyFormulationNormalization } from './formulation.js';
 import {
   normalizeProcessSteps, normalizeFormulationContext, mergeProcessSteps, mergeFormulationContext,
   verifyContextEvidence, PROCESS_NUMERIC_FIELDS,
@@ -1097,7 +1097,8 @@ export function assignIds(result) {
       // serialized result.json and the cross-batch ML dataset link observations and conditions
       // through these batch-local IDs.
       s.sample_id = sid;
-      const comps = Array.isArray(s.components) ? s.components : [];
+      const comps = applyFormulationNormalization(Array.isArray(s.components) ? s.components : [], sid);
+      s.components = comps;
       const aliasList = Array.isArray(s.aliases) ? s.aliases : [];
       const steps = Array.isArray(s.process_steps) ? s.process_steps : [];
       const context = Array.isArray(s.formulation_context) ? s.formulation_context : [];
@@ -1148,6 +1149,11 @@ export function assignIds(result) {
           unit: c.unit || '',
           basis: c.basis || '',
           note: c.note || '',
+          normalized_fraction: c.normalized_fraction ?? '',
+          normalization_type: c.normalization_type || '',
+          normalization_group: c.normalization_group || '',
+          normalization_status: c.normalization_status || 'not_normalizable',
+          normalization_note: c.normalization_note || '',
         });
       });
       steps.forEach((st, si) => {
@@ -1322,16 +1328,17 @@ function finalizeResult(result, batchDir, log) {
 }
 
 // ---------- public API ----------
-export async function runExtraction({ cfg, args = {}, log = makeLogger(), batchOverride = '' }) {
+export async function runExtraction({ cfg, args = {}, log = makeLogger(), batchOverride = '', batchDirOverride = '' }) {
   const started = Date.now();
+  const startedDate = new Date(started);
   // Normalize once so the cache key, prompts, and output config all describe the same scope.
   const enabledMetrics = normalizeEnabledMetrics(cfg.enabledMetrics);
   const enabledFormulationAspects = normalizeEnabledFormulationAspects(cfg.enabledFormulationAspects);
   cfg = { ...cfg, enabledMetrics, enabledFormulationAspects };
   const enabledSet = new Set(enabledMetrics);
-  const bid = batchOverride || batchId();
+  const bid = batchOverride || batchId(startedDate);
   const baseDir = args.outputDir ? path.resolve(args.outputDir) : path.resolve(cfg.outputDir);
-  const batchDir = path.join(baseDir, bid);
+  const batchDir = batchDirOverride ? path.resolve(String(batchDirOverride)) : reserveExtractionDir(baseDir, startedDate);
   fs.mkdirSync(path.join(batchDir, 'docs'), { recursive: true });
   const progress = makeProgress(batchDir, bid, log);
   progress.update({ stage: 'discover', message: '扫描文献来源…' });

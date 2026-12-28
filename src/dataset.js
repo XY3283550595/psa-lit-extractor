@@ -12,8 +12,9 @@ import { PROPERTIES } from './ontology.js';
 import { deriveTestConditionRows, writeJsonAtomic } from './export.js';
 import { TEST_CONDITION_COLUMNS, testConditionKey } from './conditions.js';
 import { PROCESS_NUMERIC_FIELDS, FORMULATION_CONTEXT_UNITS } from './context.js';
+import { applyFormulationNormalization } from './formulation.js';
 
-export const DATASET_SCHEMA_VERSION = '1.1';
+export const DATASET_SCHEMA_VERSION = '1.2';
 export const DEFAULT_SEED = 42;
 export const DEFAULT_RATIOS = { train: 0.8, val: 0.1, test: 0.1 };
 
@@ -43,7 +44,9 @@ export const DATASET_SAMPLE_COLUMNS = [
 ];
 export const DATASET_COMPONENT_COLUMNS = [
   'component_uid', 'sample_uid', 'doc_uid', 'group_id', 'split', 'name', 'role', 'amount_value', 'amount_text',
-  'unit', 'basis', 'note', 'source_batch_id', 'source_sample_id',
+  'unit', 'basis', 'note',
+  'normalized_fraction', 'normalization_type', 'normalization_group', 'normalization_status', 'normalization_note',
+  'source_batch_id', 'source_sample_id',
 ];
 export const DATASET_PROCESS_STEP_COLUMNS = [
   'step_uid', 'sample_uid', 'doc_uid', 'group_id', 'split', 'step_index', 'step_type', 'operation',
@@ -209,16 +212,9 @@ function compareBatchNewer(a, b) {
 }
 
 function loadBatches(outputDir, batchIds) {
-  let dirs = findBatchDirs(outputDir);
   const wanted = (Array.isArray(batchIds) ? batchIds : String(batchIds || '').split(','))
     .map((s) => String(s).trim()).filter(Boolean);
-  if (wanted.length) {
-    const set = new Set(wanted);
-    dirs = dirs.filter((d) => set.has(path.basename(d)) || set.has(path.resolve(d)));
-    const missing = wanted.filter((w) => !dirs.some((d) => path.basename(d) === w || path.resolve(d) === path.resolve(w)));
-    if (missing.length) throw new Error(`找不到指定批次: ${missing.join(', ')}`);
-  }
-  return dirs.map((dir) => {
+  const batches = findBatchDirs(outputDir).map((dir) => {
     let result;
     try { result = JSON.parse(fs.readFileSync(path.join(dir, 'result.json'), 'utf8')); } catch { return null; }
     let progress = null;
@@ -228,6 +224,13 @@ function loadBatches(outputDir, batchIds) {
       pluginVersion: result.pluginVersion || 'unknown',
     };
   }).filter(Boolean).map((b) => ({ ...b, time: timeOf(b) }));
+  if (!wanted.length) return batches;
+  // v0.11.1: accept the logical batchId even though the folder is named by extraction time;
+  // old folder names and absolute batch directory paths remain valid selectors.
+  const matches = (b, w) => String(b.batchId) === w || path.basename(b.dir) === w || path.resolve(b.dir) === path.resolve(w);
+  const missing = wanted.filter((w) => !batches.some((b) => matches(b, w)));
+  if (missing.length) throw new Error(`找不到指定批次: ${missing.join(', ')}`);
+  return batches.filter((b) => wanted.some((w) => matches(b, w)));
 }
 
 export function splitRatios(options = {}) {
@@ -458,7 +461,9 @@ export function buildDataset(options = {}) {
     const docRecipeFps = new Set();
     for (const s of docSamples) {
       const raw = s.raw;
-      const comps = componentsOfSample(raw, batchComponents);
+      // Normalization is derived deterministically in memory, so batches extracted before
+      // v0.11.0 (no stored normalization fields) and newer batches yield identical features.
+      const comps = applyFormulationNormalization(componentsOfSample(raw, batchComponents), raw.sample_id || s.sampleUid);
       const steps = rowsOfSample(raw, batchProcessSteps, 'process_steps');
       const context = rowsOfSample(raw, batchContext, 'formulation_context');
       const fp = recipeSignature(comps);
@@ -483,7 +488,11 @@ export function buildDataset(options = {}) {
           component_uid: `cmp_${shortHash(`component\0${s.sampleUid}\0${i}\0${componentLine(c)}`)}`,
           sample_uid: s.sampleUid, doc_uid: docUid, name: c.name || '', role: c.role || '',
           amount_value: c.amount_value ?? '', amount_text: c.amount_text || '', unit: c.unit || '', basis: c.basis || '',
-          note: c.note || '', source_batch_id: batch.batchId, source_sample_id: raw.sample_id || '',
+          note: c.note || '',
+          normalized_fraction: c.normalized_fraction ?? '', normalization_type: c.normalization_type || '',
+          normalization_group: c.normalization_group || '', normalization_status: c.normalization_status || 'not_normalizable',
+          normalization_note: c.normalization_note || '',
+          source_batch_id: batch.batchId, source_sample_id: raw.sample_id || '',
         });
       });
       steps.forEach((st, i) => {
@@ -665,6 +674,10 @@ export function buildDataset(options = {}) {
         coating_speed_m_min: 'm/min', coating_thickness_um: 'µm',
       },
       formulation_context: FORMULATION_CONTEXT_UNITS,
+      components: {
+        normalized_fraction: 'fraction 0..1: amount / same-sample group total; groups share additive unit family and normalized basis; no imputation/forced 100%',
+        normalization_status: 'complete | partial | not_normalizable (empty fraction = not normalized)',
+      },
       missing_value_policy: 'empty cell = not reported in source or not convertible to a single numeric value; never impute zero',
     },
     join_keys: {
@@ -672,7 +685,7 @@ export function buildDataset(options = {}) {
       components: 'sample_uid -> samples.sample_uid', process_steps: 'sample_uid -> samples.sample_uid',
       formulation_context: 'sample_uid -> samples.sample_uid',
     },
-    assumptions: ['value is canonical numeric value; figure-read values keep is_estimated=true with quality_flag=figure_read; paper model predictions (quality_flag includes model_predicted) are excluded by default', 'empty condition cells = not reported/unknown, not zero', 'unit is carried in `unit`; train separate models or normalize per property'],
+    assumptions: ['value is canonical numeric value; figure-read values keep is_estimated=true with quality_flag=figure_read; paper model predictions (quality_flag includes model_predicted) are excluded by default', 'empty condition cells = not reported/unknown, not zero', 'unit is carried in `unit`; train separate models or normalize per property', 'components.normalized_fraction is a derived within-group share (0..1) per sample plus additive unit family and normalized basis; raw amount_value/unit/basis are preserved. complete = group covers all structured components of the sample; partial = only a subset; not_normalizable = empty fraction. Groups never cross basis/unit families, amounts are never imputed, and percentages are never forced to add to 100% when the reported recipe is incomplete'],
   };
 
   const manifest = {
@@ -682,6 +695,9 @@ export function buildDataset(options = {}) {
     source_batches: batchMeta, selected_documents: docRows.length, superseded_documents: superseded,
     counts: {
       documents: docRows.length, samples: sampleRows.length, components: componentRows.length,
+      normalizedComponents: componentRows.filter((c) => c.normalization_status === 'complete' || c.normalization_status === 'partial').length,
+      completeNormalizationGroups: new Set(componentRows.filter((c) => c.normalization_status === 'complete').map((c) => c.normalization_group)).size,
+      partialNormalizationGroups: new Set(componentRows.filter((c) => c.normalization_status === 'partial').map((c) => c.normalization_group)).size,
       processSteps: processStepRows.length, formulationContext: formulationContextRows.length,
       observations: datasetRows.length, groups: groups.length,
     },
@@ -751,6 +767,7 @@ function markdownReport(manifest) {
   L.push('');
   L.push('- `dataset.csv`：全部可用观测（含 split）；`train.csv` / `val.csv` / `test.csv`：同一 schema 的切分子集。');
   L.push('- `samples.csv`：跨批次去重样品及配方字段；`components.csv`：结构化组分长表；`documents.csv`：选定文献、来源批次与分组；`splits.csv`：每个分组归属。');
+  L.push('- `components.csv` 的归一化派生列：`normalized_fraction` 为同一样品、同一计量单位族且同一 basis 的数值组分组内占比（0–1，组内合计为 1），原始 `amount_value` / `unit` / `basis` 保留；`normalization_type` 标明 wt_percent_share / mass_fraction 等类型，`normalization_group` 为 `{source_sample_id}:G{n}` 候选组 ID。`normalization_status=complete` 表示该组覆盖样品全部结构化组分；`partial` 表示仅覆盖其中一组；`not_normalizable` 表示未归一（fraction 为空，原因见 `normalization_note`）。不跨单位族/基准；当量(eq)等非组成单位不归一，ratio 仅在自身 ratio 组内计算相对份额、不与质量/摩尔/百分比混合；不补造缺量、不对缺量/负值/零合计归一，也不把非组成单位当成份额或强行补足 100%。旧批次在构建数据集时用同一规则在内存中派生，不回写原批次；`component_uid` 与用于防泄漏分组的配方指纹仍只由原始组分内容决定，加入归一化列不改变组归属。');
   L.push('- `process_steps.csv`：结构化工艺步骤长表（每行一步，按样品 `step_index` 排序；含受控 `step_type`、operation、温度/时间/升温速率/压力/湿度/UV/涂布速度与厚度等数值列、atmosphere、原文证据与核验标记、`step_uid` 与 split）。空数值表示原文未报告，不是 0；字段单位固定，详见 `schema.json` 的 `feature_units.process_steps`。');
   L.push('- `formulation_context.csv`：结构化配方状态/特性长表（每行一个 property，含 `value_text`、可解析时的规范数值 `value_numeric` 与 `unit`、`basis`、原文证据与核验标记、`context_uid` 与 split）。`value_numeric` 为空表示原文未给单一明确数值或单位无法规范化，此时以 `value_text` 为准；不要把它当作 0。与观测表通过 `sample_uid` 关联，是样品级协变量而非测试条件。');
   L.push('- `schema.json`：列名、主键、单位与切分规则；`manifest.json`：完整统计与来源；`dataset_report.md`：本报告。');

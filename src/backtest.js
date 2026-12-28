@@ -152,8 +152,19 @@ export function resolveBatchDir(outputDir, batch = 'latest') {
     const isBatchDir = (p) => fs.existsSync(path.join(p, 'result.json')) || fs.existsSync(path.join(p, 'progress.json'));
     const direct = path.resolve(b);
     if (isBatchDir(direct)) return direct;
-    const under = path.join(path.resolve(String(outputDir || '')), b);
+    const base = path.resolve(String(outputDir || ''));
+    const under = path.join(base, b);
     if (isBatchDir(under)) return under;
+    // v0.11.1: folders are named by extraction time, while batchId stays a logical label.
+    // Resolve it through result.json / progress.json metadata, newest batch folder first.
+    for (const d of findBatchDirs(base)) {
+      for (const f of ['result.json', 'progress.json']) {
+        try {
+          const meta = JSON.parse(fs.readFileSync(path.join(d, f), 'utf8'));
+          if (String(meta?.batchId || '') === b) return d;
+        } catch { /* try next file */ }
+      }
+    }
     throw new Error(`找不到批次: ${batch}`);
   }
   const dirs = findBatchDirs(outputDir);
