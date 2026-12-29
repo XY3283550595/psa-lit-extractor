@@ -17,7 +17,7 @@ function readPluginVersion() {
 }
 
 export const PLUGIN_VERSION = readPluginVersion();
-export const BUILD_MARK = 'timestamped-extraction-folders-v1';
+export const BUILD_MARK = 'evidence-review-v1';
 
 export function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));

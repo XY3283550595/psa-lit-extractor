@@ -12,7 +12,7 @@ export const SAMPLE_SYSTEM = `你是压敏胶（PSA）文献数据抽取专家�
  "sample_label":"原文中标识该样品的短标签（如 PSA-1、S1、058-2、Formulation 2）；没有标签时用 未命名-1、未命名-2",
  "system":"体系类别：溶剂型丙烯酸酯/乳液型丙烯酸酯/本体或热熔丙烯酸酯/有机硅/橡胶/聚氨酯/可降解/导电/杂化/其他 之一",
  "formulation":"规范化配方摘要：单体、预聚物、增粘树脂、交联剂、引发剂、溶剂等及其质量比/含量（用 ; 分隔，保留原文数值与单位）",
- "components":[{"name":"BA","role":"monomer","amount":"115.06","unit":"g","basis":"","note":""},{"name":"AA","role":"monomer","amount":"4.53","unit":"g","basis":"","note":""},{"name":"AIBN","role":"initiator","amount":"0.5","unit":"wt%","basis":"total monomer","note":""}],
+ "components":[{"name":"BA","amount":"115.06","unit":"g","basis":"","note":""},{"name":"AA","amount":"4.53","unit":"g","basis":"","note":""},{"name":"AIBN","amount":"0.5","unit":"wt%","basis":"total monomer","note":""}],
  "process_steps":[{"step_type":"polymerization","operation":"单体与引发剂混合后升温聚合","temperature_C":75,"time_s":14400,"heating_rate_C_min":null,"pressure_kPa":null,"relative_humidity_pct":null,"uv_dose_mJ_cm2":null,"uv_wavelength_nm":null,"coating_speed_m_min":null,"coating_thickness_um":null,"atmosphere":"N2","evidence":"原文中描述该步骤的逐字摘录","page":3,"notes":""}],
  "formulation_context":[{"property":"solids_content","value":"40","unit":"wt%","basis":"total formulation","evidence":"原文中报告该配方状态的逐字摘录","page":3,"notes":""}],
  "formulation_raw":"原文配方表格或段落的原文文本（保留数值与单位）",
@@ -32,8 +32,8 @@ export const SAMPLE_SYSTEM = `你是压敏胶（PSA）文献数据抽取专家�
 4. 一个样品在多个基材上测试仍是同一个样品，基材列全。
 5. page 必须来自 [[PAGE n]] 标记（整数）。
 6. 原文没有明确标签时，用 未命名-1、未命名-2 按出现顺序编号。
-7. components 必须是数组（没有明确配方组分时写 []），只抽取原文明确列出的配方组分，不要把测试条件、性能数值、样品名或泛泛的“丙烯酸胶”当成组分，也不要仅把它们写在 formulation 里。每个组分一项，按原文出现顺序。
-8. name 用原文最短可识别的化学名/原料代号（如 BA、AA、HDI、XL-353、lignin、PCE），保留原代号；role 只能取 monomer（单体）、polymer（预聚物/聚合物/低聚物/多元醇/基体树脂）、tackifier（增粘树脂）、plasticizer（增塑剂）、crosslinker（交联剂/固化剂）、initiator（引发剂）、catalyst（催化剂）、surfactant（表面活性剂/乳化剂）、solvent（溶剂/水）、additive（填料、增强剂、稳定剂、链转移剂等助剂）、other、unknown 之一。
+7. 一个样品/配方只输出一条记录；该配方的全部组分都放在这条记录的 components 数组里，跟随同一个 sample_label，不要把同一配方的不同组分拆成不同样品或不同行。components 必须是数组（没有明确配方组分时写 []），只抽取原文明确列出的配方组分，不要把测试条件、性能数值、样品名或泛泛的“丙烯酸胶”当成组分，也不要仅把它们写在 formulation 里。每个组分一项，按原文出现顺序。
+8. name 用原文最短可识别的化学名/原料代号（如 BA、AA、HDI、XL-353、lignin、PCE），保留原代号；不输出 role 或任何作用/类别分类字段。
 9. amount 写原文用量表达式：单一明确数值只写数字（如 "115.06"），不要带单位、不要四舍五入或自行换算；范围写原文表达式（如 "2–3"），未报告写 ""。unit 只写用量单位（如 g、wt%、mol%、phr、phm、ratio、parts）；basis 写计量基准（如 total formulation、total monomer、dry polymer），没有明确基准可留空；note 可写加入阶段、作用或范围/比值说明。原文只给组分比例（如 BA:AA = 4:1）时，分别把比例中对应数值写入各组分 amount，unit 写 ratio，basis 写原比例（如 BA:AA）。
 10. 同一种原料多次加入或承担不同作用时，按原文分别列出并在 note 区分阶段；配方是乳液/溶液时，明确列出的水、溶剂、乳化剂、引发剂也要列入。仅给商品名/通用名称且无组成时，只列该明确命名的商品/树脂本身，不猜其化学成分。商业胶带或完全未披露配方时 components 写 []。
 11. sample_label 用原文中最短、稳定的样品代号（如 A1、PSA-1、058-2）；不要把剂量、温度、工艺或性能描述拼进标签，这些信息写进 conditions_raw 或 process。同一配方多处出现保持同一标签。
@@ -82,12 +82,12 @@ const SAMPLE_BASE_PROMPT = `你是压敏胶（PSA）文献数据抽取专家。�
 const SAMPLE_COMPONENT_PROMPT = `【配方组分（已启用）】
 输出字段还必须包含：
  "formulation":"规范化配方摘要：单体、预聚物、增粘树脂、交联剂、引发剂、溶剂等及其质量比/含量（用 ; 分隔，保留原文数值与单位）",
- "components":[{"name":"BA","role":"monomer","amount":"115.06","unit":"g","basis":"","note":""}],
+ "components":[{"name":"BA","amount":"115.06","unit":"g","basis":"","note":""}],
  "formulation_raw":"原文配方表格或段落的原文文本（保留数值与单位）",
 规则：
-- components 必须是数组，只抽取原文明确列出的配方组分，按原文出现顺序；没有明确组分时写 []，不要把测试条件、性能数值、样品名或泛泛的“丙烯酸胶”当成组分。
+- components 属于当前这一条样品/配方记录，同一配方的全部组分都放在同一条记录的 components 数组里，不要把同一配方的组分拆成多条样品或不同行。components 必须是数组，只抽取原文明确列出的配方组分，按原文出现顺序；没有明确组分时写 []，不要把测试条件、性能数值、样品名或泛泛的“丙烯酸胶”当成组分。
 - name 用原文最短可识别的化学名/原料代号并保留原代号（如 BA、AA、HDI、XL-353、lignin、PCE）。
-- role 只能取 monomer、polymer、tackifier、plasticizer、crosslinker、initiator、catalyst、surfactant、solvent、additive、other、unknown 之一。
+- 不输出 role 或任何作用/类别分类字段；需要说明加入阶段或用途时写在 note。
 - amount 写原文用量表达式：单一明确数值只写数字（如 "115.06"），不带单位、不四舍五入或自行换算；范围写原文表达式（如 "2–3"），未报告写 ""。unit 写用量单位（如 g、wt%、mol%、phr、ratio、parts）；basis 写计量基准（如 total formulation、total monomer、dry polymer），无明确基准留空；note 写加入阶段、作用或范围/比值说明。原文只给比例（如 BA:AA = 4:1）时，分别把对应数值写入 amount，unit 写 ratio，basis 写原比例。
 - 同一种原料多次加入或承担不同作用时按原文分别列出，并在 note 区分阶段；乳液/溶液中明确列出的水、溶剂、乳化剂、引发剂也要列入。仅给商品名/通用名且无组成时，只列该明确命名的商品/树脂本身，不猜化学成分；商业胶带或完全未披露配方时 components 写 []。`;
 

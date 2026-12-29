@@ -29,8 +29,8 @@ function csvObjects(file) {
 }
 
 test('rolling-ball: registry exposes two focused tack metrics and independent enable/disable scope', () => {
-  assert.equal(PLUGIN_VERSION, '0.11.1');
-  assert.equal(BUILD_MARK, 'timestamped-extraction-folders-v1');
+  assert.equal(PLUGIN_VERSION, '0.13.0');
+  assert.equal(BUILD_MARK, 'evidence-review-v1');
   assert.equal(PROPERTIES.length, 9);
   assert.equal(ALL_METRICS.length, 9);
   assert.ok(ALL_METRICS.includes('rolling_ball_tack') && ALL_METRICS.includes('rolling_ball_number'));

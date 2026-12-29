@@ -1,11 +1,11 @@
 // DSH host plugin: PSA (pressure-sensitive adhesive) literature data extractor.
-// Registers model-visible tools: psa_library / psa_extract / psa_status / psa_audit / psa_backtest / psa_export / psa_dataset / psa_schema.
+// Registers model-visible tools: psa_library / psa_extract / psa_status / psa_audit / psa_evidence / psa_backtest / psa_export / psa_dataset / psa_schema.
 import fs from 'node:fs';
 import path from 'node:path';
 import { Config, readConfig } from './src/config.js';
 import { ALL_METRICS } from './src/metrics.js';
 import { ALL_FORMULATION_ASPECTS, formulationAspectsPayload } from './src/formulation_scope.js';
-import { registerMetricsRoute, METRICS_ROUTE_PATH } from './src/settings.js';
+import { registerMetricsRoute, METRICS_ROUTE_PATH, reviewPayload } from './src/settings.js';
 import { batchId, reserveExtractionDir, makeLogger, fmtDate, BUILD_MARK, PLUGIN_VERSION } from './src/util.js';
 import { createLlm } from './src/llm.js';
 import { readPdfPages } from './src/pdf.js';
@@ -17,7 +17,7 @@ import { writeBatchFiles, writeJsonAtomic, SAMPLE_COLUMNS, OBSERVATION_COLUMNS, 
 import { PROPERTIES, ONTOLOGY_PROMPT } from './src/ontology.js';
 import { resolveBatchDir, findBatchDirs, runBacktest, loadGold, normalizeDoi } from './src/backtest.js';
 import { PROBE_CONDITION_COLUMNS, PROBE_PROPERTIES, PROBE_SHAPES } from './src/probe.js';
-import { COMPONENT_COLUMNS, COMPONENT_ROLES, COMPONENT_NORMALIZATION_COLUMNS } from './src/formulation.js';
+import { COMPONENT_COLUMNS, COMPONENT_NORMALIZATION_COLUMNS, FORMULATION_BASE_COLUMNS, INGREDIENT_COLUMN_PREFIX } from './src/formulation.js';
 import { TEST_CONDITION_COLUMNS, TEST_TYPES } from './src/conditions.js';
 import {
   PROCESS_STEP_COLUMNS, PROCESS_STEP_TYPES, FORMULATION_CONTEXT_COLUMNS,
@@ -25,6 +25,12 @@ import {
   FORMULATION_CONTEXT_NUMERIC_PROPERTIES,
 } from './src/context.js';
 import { writeDataset, DATASET_SCHEMA_VERSION, DATASET_COLUMNS_BY_FILE, DEFAULT_RATIOS } from './src/dataset.js';
+import {
+  openEvidenceDb, evidenceDbPath, evidenceCounts, indexBatch, indexAllBatches, overviewEvidence,
+  queryObservationEvidence, findEvidence, searchText, verifyEvidenceBatch,
+  EVIDENCE_SCHEMA_VERSION, EVIDENCE_DB_FILENAME, EVIDENCE_VIEWS_DIRNAME,
+} from './src/evidence_db.js';
+import { renderEvidence, clearRenderCache } from './src/render_evidence.js';
 
 export const name = 'psa-lit-extractor';
 export const inject = ['tools'];
@@ -35,16 +41,17 @@ const GUIDANCE = [
   '探针初粘附加测试条件：每条 probe_tack / probe_tack_N 观测旁可带结构化的 probe_conditions 记录（探针材质/形状/直径mm/面积mm²、接触力N、接触压力kPa、接触时间s、分离速度mm/s、测试温度°C 及原文证据页码），输出到 probe_conditions.csv 与 Excel 的“探针测试条件”工作表；该表是解释初粘力差异的协变量，不改变初粘力主值、不参与回测。',
   '统一测试条件（2026-12-25 起，v0.7.0）：新增按测试类型组织的 test_conditions 宽表（一行一条观测），与每条观测按 observation_id 一对一；test_type 分为 probe_tack（探针初粘，同 probe_conditions 投影）、loop_tack（环形初粘宽度/接触面积/接触时间/分离速度等）、rolling_ball（滚球初粘，钢球直径 mm/质量 g/斜面倾角 deg/助跑距离 mm 等协变量）、peel（角度/速度/停留时间/试样宽度等）、static_shear（持粘载荷/搭接宽度/长度/面积/停留时间/测试时长等），另含温度、湿度、方法、原文证据与 condition_evidence_verified。输出 test_conditions.csv、Excel「测试条件」工作表、SQLite test_conditions 表；未报告留空，不改变主观测值。',
   '结构化工艺与配方上下文（v0.7.1）：样品抽取新增 process_steps（按实际顺序的工艺步骤：step_type、operation、temperature_C、time_s、heating_rate_C_min、pressure_kPa、relative_humidity_pct、uv_dose_mJ_cm2、uv_wavelength_nm、coating_speed_m_min、coating_thickness_um、atmosphere，仅原文明确报告时填数值并换算为固定单位，否则空）和 formulation_context（配方状态/特性：property 取 solids_content/viscosity/ph/appearance/density/mixing_ratio/neutralization_degree/molecular_weight/acid_value/hydroxyl_value/glass_transition_temperature_C/other；value_text 保留原文值，value_numeric 仅在单一明确数值且单位可规范化时填写，unit 为规范单位，basis 为原文依据）。每条带 evidence_quote/evidence_page/evidence_verified，抽取后逐字核验。输出 process_steps.csv、formulation_context.csv，以及 Excel「工艺步骤」「配方上下文」工作表和 SQLite 同名表；samples.csv 增加 process_step_count / formulation_context_count；老批次对应 CSV 只有表头，不从自由文本猜造。',
-  '配方与性能关联（2026-12-25 起）：samples 增加结构化配方组分数及 components_json，并另出 components.csv（一行一个组分：name/role/amount_value/amount_text/unit/basis/note；v0.11.0 起另含派生归一化列 normalized_fraction/normalization_type/normalization_group/normalization_status/normalization_note）。原始 amount_value/amount_text/unit/basis 保留不改；normalized_fraction 仅对同一样品、同一计量单位族且同一 basis 的数值组分计算为组内占比（0–1，组内合计为 1），不跨单位族/基准、不补造缺失、不对缺量/负值/零合计归一，也不把非组成单位当成份额或强行补足 100%。normalization_status：complete=该组覆盖样品全部结构化组分；partial=仅归一其中一组；not_normalizable=未归一（占比留空，原因见 normalization_note）。样品编号采用批次内短号 F001…（配方抽取建立的样品）与 U001…（仅由性能观测标签自动补建的样品）。性能观测优先按标签精确/别名确定性匹配，剩余描述性标签才由模型结合配方与上下文对齐；observations 保留 sample_label_original 与 link_status（exact/alias/llm_matched/auto_created）。',
+  '配方与性能关联（2026-12-25 起）：samples 增加结构化配方组分数及 components_json；v0.12.0 起 components.csv 为一行一个配方的宽表（固定列 batch_id/sample_id/sample_label/component_count + 每种原料一列 ingredient:<原料名> + 末尾 components_json 明细），不再分列到多行，也不再抽取或输出 role；原始 amount_value/amount_text/unit/basis/note 保留在明细内。明细中每条组分含派生归一化字段 normalized_fraction/normalization_type/normalization_group/normalization_status/normalization_note；原始 amount_value/amount_text/unit/basis 保留不改；normalized_fraction 仅对同一样品、同一计量单位族且同一 basis 的数值组分计算为组内占比（0–1，组内合计为 1），不跨单位族/基准、不补造缺失、不对缺量/负值/零合计归一，也不把非组成单位当成份额或强行补足 100%。normalization_status：complete=该组覆盖样品全部结构化组分；partial=仅归一其中一组；not_normalizable=未归一（占比留空，原因见 normalization_note）。样品编号采用批次内短号 F001…（配方抽取建立的样品）与 U001…（仅由性能观测标签自动补建的样品）。性能观测优先按标签精确/别名确定性匹配，剩余描述性标签才由模型结合配方与上下文对齐；observations 保留 sample_label_original 与 link_status（exact/alias/llm_matched/auto_created）。',
   '跨批次机器学习数据集（v0.7.0；v0.7.1 增加结构化工艺/配方上下文；v0.11.0 为 schema 1.2 增加组分归一化列）：psa_dataset 扫描同一输出目录下多个已完成批次，按文档身份选最新成功抽取并去重，生成稳定内容哈希 ID（doc_uid/sample_uid/obs_uid/group_id，以及组分的 component_uid、工艺步骤的 step_uid、配方上下文的 context_uid）与防泄漏切分：同一文档或共享完全相同结构化配方的文档处于同一连通组，整组只进入 train/val/test 之一。输出 dataset.csv、train/val/test.csv、samples.csv、components.csv、process_steps.csv、formulation_context.csv、documents.csv、splits.csv、schema.json、manifest.json、dataset_report.md（schema 1.2）；默认输出到 <outputDir>/ml_dataset。process_steps / formulation_context 为样品级长表，通过 sample_uid 关联 samples/dataset，并带 group_id 与 split。components.csv 与 samples.components_json 带 normalized_fraction / normalization_type / normalization_group / normalization_status / normalization_note；旧批次在构建时按同一确定性规则在内存派生，不回写原批次；component_uid 与配方指纹只用原始组分内容，分组归属不因归一化列改变。默认保留读图估值（is_estimated=true/quality_flag=figure_read），只排除论文模型预测（quality_flag 含 model_predicted）；includeEstimated=true 可纳入模型预测。',
-  '工具：psa_library（查看 Zotero 库、PDF 目录与金标准现状）、psa_extract（开始抽取；默认等待完成，wait=false 可后台跑）、psa_status（查看批次进度/结果）、psa_backtest（按 DOI+指标族+单位+条件+数值容差对金标准回测，报告命中率）、psa_export（重新生成批次文件）、psa_dataset（跨批次构建 ML 数据集并做防泄漏切分）、psa_schema（字段与指标本体说明）。',
+  '工具：psa_library（查看 Zotero 库、PDF 目录与金标准现状）、psa_extract（开始抽取；默认等待完成，wait=false 可后台跑）、psa_status（查看批次进度/结果及自动复核状态）、psa_evidence（本地可复核证据库：索引已完成批次、查原文窗口、FTS5 全文检索、复核统计、渲染证据页/图裁剪、清理渲染缓存）、psa_backtest（按 DOI+指标族+单位+条件+数值容差对金标准回测，报告命中率）、psa_export（重新生成批次文件）、psa_dataset（跨批次构建 ML 数据集并做防泄漏切分）、psa_schema（字段与指标本体说明）。',
+  '本地可复核证据库与自动复核（v0.13.0）：每次新抽取完成后，若配置 reviewEnabled=true（默认开启，可在侧栏「压敏胶指标」面板或插件详情页「压敏胶抓取设置」卡片中切换「抽取后自动复核」，保存后只对之后的新抽取生效），程序自动把本批次写入 <outputDir>/psa_evidence.sqlite 并汇总锚点质量；关闭则跳过自动复核，但抽取主流程、数值、导出与历史结果不受影响，仍可手动 psa_evidence action=index/verify。证据库独立于批次与 psa_audit：documents（PDF 字节 SHA-256 文档身份，本地原 PDF 缺失/变化会标记）、pages（原始页文本 + FTS5 全文索引）、evidence（逐字/部分/前缀定位及页码、偏移、引文归一化、出现次数、置信度、locator JSON）、observations（观测、页码、属性、值、单位、锚点、原批次 evidence_verified）、renders（带 bbox/scale/renderer 版本的内容寻址派生 PNG 登记，按需渲染时写入）与 batches 等元数据。锚点类型为 exact/partial/prefix/not_found/page_only；partial/prefix/not_found/page_only 或无锚点只表示建议人工回看原文，不等于数值错误，也不代表实验有效性或科学真值。渲染文件只写入 <outputDir>/evidence_views/，可按 renderId 复用，clear_cache 仅清理本库登记的视图。psa_evidence 不会修改原始 PDF、抽取批次、观测值、金标准或 ML 数据集；自动复核结果（或失败状态）只记录在批次 result.json/progress.json 的 review 字段中，不回滚已完成的抽取，也不改变已有观测值或 evidence_verified。',
   '抓取范围前端（v0.8.0 性能指标，v0.8.2 配方条件）：DSH 侧栏底部的「压敏胶指标」快捷入口（设置/账号区旁，折叠侧栏时显示图标，点击后打开「压敏胶抓取设置」）会弹出紧凑设置面板；也可从 DSH 插件详情页的「压敏胶抓取指标」卡片设置。两处都可按初粘力 / 粘接力 / 内聚力勾选允许抽取的 9 项性能指标（初粘力下新增滚球初粘·滚动距离与滚球初粘·最大球号，配置项 enabledMetrics，至少启用 1 项），并新增按「配方条件」组勾选配方组分 components、工艺步骤 process_steps、配方性质 formulation_context（固含量、黏度、pH、Tg 等，配置项 enabledFormulationAspects，默认三项全开，可全关做纯性能抽取）。保存后仅对下一次新抽取生效：已启用的性能和配方条件才进入模型提示与结果校验/导出，关闭的配方方面不会被抽出，也不会由标签自动补建；样品标签、体系、测试条件与基材等关联信息仍保留。已有批次、ML 数据集与历史缓存不会被改写，但当前启用范围参与缓存键，切换范围后不会误用其他范围的缓存；回测与 psa_dataset 也不按当前开关筛减历史数据。psa_extract 与 psa_status 会显示当次实际启用的性能指标与配方条件范围。',
   '典型流程：用户说“从文献里抽数据/抽取压敏胶配方性能”时，先用 psa_library 确认是否有可用 PDF，再用 psa_extract；长任务可 wait=false 后用 psa_status 轮询。抽取完成后按需 psa_backtest。数据只写入输出目录的独立新批次，不改 Zotero、现有库或金标准。',
   '版本标注（v0.6.1 起）：输出会记录抽取所用插件版本号——result.json 顶层 pluginVersion/buildMark，documents.csv / docs/*.json / SQLite documents 表的 plugin_version，报告头部及 Excel「说明」工作表；旧批次重新导出时不伪造版本。',
   '证据与一致性审计（v0.9.0，借鉴 ThermoML agentic framework 的分级证据门控与来源 ID 思路）：每次新抽取与 psa_export 会在原有 evidence_verified 之外生成 evidence_ledger.csv（逐条主张：观测、探针条件、统一条件、工艺步骤、配方上下文）、audit_report.json、audit_report.md，并在 result.json.audit / 报告概览中给出 pass / pass_with_warnings / review_required。deterministic 检查包括引文在页文本中重定位、数字是否字面出现（换算/派生量仅告警）、ID/每观测恰一条件/样品计数/正数等引用与一致性、平头圆柱面积 A=πd²/4 与压力-力、搭接面积=宽×长。它只是词法/结构审计，不判断语义真值或实验有效性；无页文本（旧批次/缓存）时标为 stored_flags_only/not_rechecked，不冒充重新核对原文。psa_audit 可对已有批次重新审计：本地原 PDF 仍可用时重读页文本；缺失时保留已有完整审计或降级为存储标记复查。审计不修改观测值、金标准、历史批次或 ML 数据集。',
   '工具新增 psa_audit（对批次做证据与一致性审计；校验引文、数字字面、ID/计数与探针/搭接几何）。审计结论不是科学正确性的证明；pass_with_warnings 建议人工抽检，review_required 先处理错误。',
   '滚球初粘（v0.10.0）：初粘力下新增两项独立指标——rolling_ball_tack 为球在胶面停止前滚过的距离（统一 mm；反向指标，数值越小初粘越好，保持原方向，不取倒数），rolling_ball_number 为最大可粘球号（有序等级，value_standard 保留正球号数值，unit_standard=dimensionless）；后者兼容旧名 tack_ball/旧金标准球号回测，但不与滚动距离、钢球直径、探针/环形初粘混配。原文须明确是水平胶面滚球法；钢球直径/质量、斜面倾角、释放点到胶面的助跑距离等写入 test_conditions（test_type=rolling_ball）的 rolling_ball_diameter_mm / rolling_ball_mass_g / rolling_ball_incline_angle_deg / rolling_ball_runup_distance_mm，仅作解释协变量，不改变主值、不参与回测。滚动距离支持长度单位换算，最大球号仅接受正球号及等级标签/无量纲/空单位，带长度单位的球号或直径不会被当成球号；看不清等级/方向/口径时留空。可在初粘力组内单项启停，旧批次不改写。',
-  '配方组分归一化（v0.11.0）：components.csv / Excel「配方组分」/ SQLite components / samples.components_json / ML 数据集 components 增加派生列 normalized_fraction（组内占比，0–1）、normalization_type、normalization_group、normalization_status、normalization_note。按同一样品、同一计量单位族（wt% / mol% / vol% / % / ratio / phr / phm / parts 各自独立；mass、volume、mole 各自族内换算）且同一规范化 basis 分组；仅当组内所有成员都有有限非负数值、成员至少 2 个且合计 > 0 才归一。complete=组覆盖样品全部结构化组分；partial=仅归一其中一组，样品还有其他组分未纳入；not_normalizable=占比留空，原因见 note。原始 amount_value/amount_text/unit/basis 不改，不跨单位族/基准；当量(eq)等非组成单位不归一，ratio 仅在自身 group 内取相对份额、不与质量/摩尔/百分比混合；不补造缺失、不强制补足 100%。新抽取在 assignIds 时派生并存储；psa_export 与 psa_dataset 对旧批次按同一规则派生（旧批次文件默认不被改写，重新导出时才写出派生列）；归一化不改变观测值、金标准、回测或配方分组。',
+  '配方组分归一化（v0.11.0；v0.12.0 起组分输出改为一配方一行宽表且无 role）：宽表每行的 components_json 明细、samples.components_json 与 ML 数据集组分特征长表 components.csv 的每条组分含派生字段 normalized_fraction（组内占比，0–1）、normalization_type、normalization_group、normalization_status、normalization_note（批次宽表顶层不再单列这些字段）。按同一样品、同一计量单位族（wt% / mol% / vol% / % / ratio / phr / phm / parts 各自独立；mass、volume、mole 各自族内换算）且同一规范化 basis 分组；仅当组内所有成员都有有限非负数值、成员至少 2 个且合计 > 0 才归一。complete=组覆盖样品全部结构化组分；partial=仅归一其中一组，样品还有其他组分未纳入；not_normalizable=占比留空，原因见 note。原始 amount_value/amount_text/unit/basis 不改，不跨单位族/基准；当量(eq)等非组成单位不归一，ratio 仅在自身 group 内取相对份额、不与质量/摩尔/百分比混合；不补造缺失、不强制补足 100%。新抽取在 assignIds 时派生并存入一配方一行的 components_json；psa_export 与 psa_dataset 对旧批次（旧的每组分一行、含 role）按同一规则派生并把导出物汇总为宽表（旧 role 忽略，原始用量值保留）；归一化不改变观测值、金标准、回测或配方分组。',
   '输出目录（v0.11.1）：每次抽取都在输出目录下新建一个以本地抽取开始时间命名的独立文件夹，格式 <YYYYMMDD-HHMMSS>，如同一秒内多次启动或同名目录已存在则追加 -2、-3…；每次抽取都新建目录，不复用旧结果。batchId 仍是逻辑批次号（默认 NB-YYYYMMDD-HHMMSS，可自定义），xlsx/sqlite 仍以 batchId 命名（位于时间目录内）；psa_status / psa_export / psa_backtest / psa_audit / psa_dataset 可按逻辑 batchId、latest 或批次目录路径定位，旧版 outputDir/<batchId>/ 批次目录保持兼容、不被改写。',
   'v1 限制：不识别图片型扫描件（无文字层）；中文/专利仅尽力支持。模型调用按插件配置（DeepSeek API Key 或当前对话模型）。',
 ].join('\n');
@@ -127,7 +134,7 @@ function renderExtractResult(value) {
 function buildExtractTool(ctx, getCfg) {
   return {
     name: 'psa_extract',
-    description: 'Extract PSA samples (formulation/process), structured formulation components (name/role/amount/unit/basis), structured process steps (process_steps: step_type/operation/temperature_C/time_s/heating_rate_C_min/pressure_kPa/relative_humidity_pct/uv_dose_mJ_cm2/uv_wavelength_nm/coating_speed_m_min/coating_thickness_um/atmosphere, numeric only when clearly reported and unit-normalizable) and formulation context (formulation_context: property/value_text/value_numeric/unit/basis for solids_content/viscosity/ph/appearance/density/mixing_ratio/neutralization_degree/molecular_weight/acid_value/hydroxyl_value/glass_transition_temperature_C/other) into process_steps.csv, formulation_context.csv and dedicated Excel sheets, plus numeric property observations from local PDF literature into an independent batch (CSV/Excel/JSON/SQLite), with evidence quote + page per value. Every run creates its own new folder named by local extraction start time (YYYYMMDD-HHMMSS, with -2, -3… on same-second collisions) under outputDir; batchId remains the logical batch label and xlsx/sqlite file names still use it. Outputs are stamped with the extracting plugin version (result.json pluginVersion, documents plugin_version, report and Excel notes). Samples use short batch-local IDs (F001… for formulation samples, U001… for observation-only auto-created samples); observations keep sample_label_original and link_status. Test-condition covariates are captured in a unified test_conditions table (probe_tack / loop_tack / rolling_ball / peel / static_shear: temperature, humidity, speed, dwell, width/area, ball diameter/mass/incline/run-up, static load etc., with evidence), exported as test_conditions.csv and a dedicated Excel sheet; probe_conditions.csv remains as the probe-specific view. Conditions do not replace main property values. Extraction scope is controlled by plugin config: enabledMetrics selects the core performance metrics (at least one), and enabledFormulationAspects independently enables components, process_steps and/or formulation_context (all enabled by default; an empty list means performance-only extraction). Both scopes are set in the sidebar quick panel or plugin-detail front-end card; only enabled metrics and formulation aspects are prompted and allowed in outputs and in the cache key, while sample labels, systems and raw test conditions remain available for linking. Formulation scope changes do not modify existing batches or ML datasets. Default waits for completion; set wait=false for a long run, then poll psa_status. Args: paths[] (explicit PDF files or folders), dirs[] (folders scanned recursively for PDFs), source (auto|zotero|pdf_dir), doi, tag, limit, outputDir, batchId, backend (auto|api|harness), model, concurrency, docConcurrency (documents processed in parallel, default 2), cache (reuse earlier extraction of the same PDF+model+params, default true), wait. Local inputs (paths/dirs) skip Zotero discovery and identify DOI/title/year from the PDF itself.',
+    description: 'Extract PSA samples (formulation/process), structured formulation components in a wide table with one row per formulation (fixed columns + dynamic ingredient:<name> columns + components_json detail holding name/amount/unit/basis/note/normalization fields; no role field), structured process steps (process_steps: step_type/operation/temperature_C/time_s/heating_rate_C_min/pressure_kPa/relative_humidity_pct/uv_dose_mJ_cm2/uv_wavelength_nm/coating_speed_m_min/coating_thickness_um/atmosphere, numeric only when clearly reported and unit-normalizable) and formulation context (formulation_context: property/value_text/value_numeric/unit/basis for solids_content/viscosity/ph/appearance/density/mixing_ratio/neutralization_degree/molecular_weight/acid_value/hydroxyl_value/glass_transition_temperature_C/other) into process_steps.csv, formulation_context.csv and dedicated Excel sheets, plus numeric property observations from local PDF literature into an independent batch (CSV/Excel/JSON/SQLite), with evidence quote + page per value. Every run creates its own new folder named by local extraction start time (YYYYMMDD-HHMMSS, with -2, -3… on same-second collisions) under outputDir; batchId remains the logical batch label and xlsx/sqlite file names still use it. Outputs are stamped with the extracting plugin version (result.json pluginVersion, documents plugin_version, report and Excel notes). Samples use short batch-local IDs (F001… for formulation samples, U001… for observation-only auto-created samples); observations keep sample_label_original and link_status. Test-condition covariates are captured in a unified test_conditions table (probe_tack / loop_tack / rolling_ball / peel / static_shear: temperature, humidity, speed, dwell, width/area, ball diameter/mass/incline/run-up, static load etc., with evidence), exported as test_conditions.csv and a dedicated Excel sheet; probe_conditions.csv remains as the probe-specific view. Conditions do not replace main property values. Extraction scope is controlled by plugin config: enabledMetrics selects the core performance metrics (at least one), and enabledFormulationAspects independently enables components, process_steps and/or formulation_context (all enabled by default; an empty list means performance-only extraction). Both scopes are set in the sidebar quick panel or plugin-detail front-end card; only enabled metrics and formulation aspects are prompted and allowed in outputs and in the cache key, while sample labels, systems and raw test conditions remain available for linking. Formulation scope changes do not modify existing batches or ML datasets. Default waits for completion; set wait=false for a long run, then poll psa_status. Args: paths[] (explicit PDF files or folders), dirs[] (folders scanned recursively for PDFs), source (auto|zotero|pdf_dir), doi, tag, limit, outputDir, batchId, backend (auto|api|harness), model, concurrency, docConcurrency (documents processed in parallel, default 2), cache (reuse earlier extraction of the same PDF+model+params, default true), wait. Local inputs (paths/dirs) skip Zotero discovery and identify DOI/title/year from the PDF itself.',
     parameters: {
       type: 'object',
       properties: {
@@ -252,6 +259,13 @@ function buildStatusTool(getCfg) {
       if (v.result && !v.result.error) L.push(`插件版本: ${v.result.pluginVersion || '未记录（旧批次）'}`);
       if (v.result && !v.result.error) L.push(`启用指标: ${formatEnabledMetrics(v.result.enabledMetrics)}`);
       if (v.result && !v.result.error) L.push(`启用配方条件: ${formatEnabledFormulationAspects(v.result.enabledFormulationAspects)}`);
+      if (v.result && !v.result.error && v.result.reviewEnabled !== null && v.result.reviewEnabled !== undefined) L.push(`自动复核开关: ${v.result.reviewEnabled ? '开启' : '关闭'}`);
+      if (v.review && v.review.enabled !== false) {
+        if (v.review.status === 'error') L.push(`自动复核: 失败（${v.review.error || '未知错误'}）；抽取结果不受影响，可手动调用 psa_evidence。`);
+        else if (v.review.verify) L.push(`自动复核: ${v.review.status} · 观测 ${v.review.verify.observations} · 精确 ${v.review.verify.exact} / 部分 ${v.review.verify.partial} / 前缀 ${v.review.verify.prefix} / 未找到 ${v.review.verify.not_found} / 仅页码 ${v.review.verify.page_only} / 无锚点 ${v.review.verify.no_anchor} · 建议人工复核 ${v.review.verify.review_items} 条 · 证据库 ${v.review.dbPath}`);
+        else L.push(`自动复核: ${v.review.status}${v.review.note ? ' · ' + v.review.note : ''}`);
+      } else if (v.review && v.review.enabled === false) L.push('自动复核: 已关闭（抽取时未执行）');
+      else if (v.result?.status === 'done') L.push('自动复核: 未记录（旧批次；可手动调用 psa_evidence action=index/verify）');
       if (v.files) L.push(`文件: ${v.files.xlsx} | ${v.files.observations}`);
       if (v.recent?.length) {
         L.push('最近批次:');
@@ -288,6 +302,7 @@ function buildStatusTool(getCfg) {
               buildMark: r.buildMark || '',
               enabledMetrics: Array.isArray(r.config?.enabledMetrics) ? r.config.enabledMetrics : null,
               enabledFormulationAspects: Array.isArray(r.config?.enabledFormulationAspects) ? r.config.enabledFormulationAspects : null,
+              reviewEnabled: typeof r.config?.reviewEnabled === 'boolean' ? r.config.reviewEnabled : null,
             };
           } catch (err) { result = { error: String(err?.message || err) }; }
         }
@@ -306,7 +321,7 @@ function buildStatusTool(getCfg) {
             updatedAt: p?.updatedAt || r?.finishedAt || '',
           };
         });
-        return { batchId: bid, batchDir, running: activeRuns.has(path.resolve(batchDir)), progress, result, recent, files: batchFilesSummary(batchDir, bid) };
+        return { batchId: bid, batchDir, running: activeRuns.has(path.resolve(batchDir)), progress, result, review: progress?.result?.review || result?.review || null, recent, files: batchFilesSummary(batchDir, bid) };
       } catch (err) {
         return { error: String(err?.message || err) };
       }
@@ -567,17 +582,213 @@ function buildAuditTool(getCfg) {
   };
 }
 
+function evidenceBatchList(db) {
+  return db.prepare(`SELECT b.batch_id, b.batch_dir, b.plugin_version, b.model, b.indexed_at,
+    (SELECT COUNT(*) FROM batch_docs bd WHERE bd.batch_id = b.batch_id) AS documents,
+    (SELECT COUNT(*) FROM observations o WHERE o.batch_id = b.batch_id) AS observations,
+    (SELECT COUNT(*) FROM observations o WHERE o.batch_id = b.batch_id AND o.evidence_id IS NOT NULL) AS anchored
+    FROM batches b ORDER BY b.indexed_at DESC`).all();
+}
+
+/**
+ * Local evidence review tool. All actions operate on the independent psa_evidence.sqlite;
+ * none of them edits extraction batches, raw PDFs, gold standards or ML datasets.
+ */
+function buildEvidenceTool(getCfg) {
+  const ACTIONS = ['status', 'index', 'overview', 'get', 'find', 'search', 'verify', 'render', 'clear_cache'];
+  return {
+    name: 'psa_evidence',
+    description: '本地可复核证据库（独立于抽取批次与 psa_audit）：把已完成批次的观测证据锚点写入 <outputDir>/psa_evidence.sqlite，页面全文进 FTS5，可按 observationId/evidenceId 查原文窗口、按属性/DOI 筛选、全文检索、统计锚点质量（exact/partial/prefix/not_found/page_only）、把证据图表按 bbox 或整页渲染为可重建的派生 PNG。只重新定位/展示原文，不改写观测值、原始 PDF、金标准或 ML 数据集，也不判断实验语义真值。Actions: status（默认，查看库是否存在与总览）/ index（索引全部已完成批次，或 args.batches 指定批次；可 force=true）/ overview / get（args.observationId 或 args.evidenceId，可加 batchId）/ find（doi/title/property/unit/batchId）/ search（FTS5 query，可加 docId/batchId）/ verify（按 batchId 统计锚点与需人工查看项）/ render（evidenceId 或 batchId+observationId；view=auto|page|crop；scale 1–5；paddingPx 0–500；输出 evidence_views/ 派生 PNG）/ clear_cache（仅删本库登记且位于 evidence_views/ 的渲染缓存；可 docId/olderThanDays）。输出目录参数 outputDir 默认取插件配置。',
+    parameters: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: ACTIONS, description: '操作，默认 status' },
+        outputDir: { type: 'string', description: '输出根目录（证据库与其 evidence_views/ 所在目录），默认插件配置 outputDir' },
+        batch: { type: 'string', description: 'index 时指定单个批次：逻辑 batchId、latest、时间目录名或批次目录路径' },
+        batches: { type: 'array', items: { type: 'string' }, description: 'index 时指定多个批次（id/目录）；省略则索引输出目录下全部已完成批次' },
+        force: { type: 'boolean', description: 'index 时忽略缓存强制重读并重写该批次索引' },
+        batchId: { type: 'string', description: '逻辑批次号（get/find/search/verify/render 可用）' },
+        observationId: { type: 'string', description: '观测编号，例如 O-...；get/render 使用' },
+        evidenceId: { type: 'string', description: '证据锚点 ID（ev_...）；get/render 使用' },
+        view: { type: 'string', enum: ['auto', 'page', 'crop'], description: '渲染视图：auto=figure/table 且有可信 bbox 才裁剪，否则整页；page=整页；crop=按 bbox 裁剪，无 bbox 会明确报错' },
+        scale: { type: 'number', description: '渲染倍率 1–5，默认 2' },
+        paddingPx: { type: 'integer', description: '裁剪时四周留白像素，0–500，默认 12' },
+        docId: { type: 'string', description: '证据库内 PDF 文档 SHA-256 doc_id（search/render 缓存过滤）' },
+        doi: { type: 'string' }, title: { type: 'string' }, property: { type: 'string' }, unit: { type: 'string' },
+        query: { type: 'string', description: 'search 的 FTS5 检索式，例如 probe OR tack、短语用双引号' },
+        limit: { type: 'integer', description: 'find 默认 50（最多 500）；search 默认 20（最多 100）' },
+        olderThanDays: { type: 'number', description: 'clear_cache 时只清理早于指定天数的派生 PNG' },
+      },
+    },
+    output: { schema: EMPTY_SCHEMA, render: (_a, v) => {
+      if (v.error) return renderText(`psa_evidence: ${v.error}${v.message ? `\n${v.message}` : ''}`);
+      const L = [];
+      const db = v.dbPath || '';
+      if (v.action === 'status' && !v.exists) return renderText(`psa_evidence: 尚未建立证据库\n位置: ${db}\n${v.note || ''}`);
+      if (v.action === 'status' || v.action === 'overview' || v.action === 'index') {
+        const o = v.overview || v.counts || {};
+        L.push(`证据库: ${db}`);
+        if (v.action === 'index' && v.index) {
+          if (Array.isArray(v.index.batches)) {
+            L.push(`索引完成: 新索引 ${v.index.indexed} 个，缓存/跳过 ${v.index.skipped} 个`);
+            for (const b of v.index.batches) L.push(`  - ${b.batchId}: ${b.skipped ? (b.warnings || []).join('; ') || '跳过' : b.cached ? '缓存命中' : `文档 ${b.documents} / 观测 ${b.observations} / 已定位 ${b.anchored}`}${b.warnings?.length ? `（${b.warnings.length} 条告警）` : ''}`);
+          } else {
+            L.push(`索引 ${v.index.batchId}: ${v.index.skipped ? '跳过' : v.index.cached ? '缓存命中（未重读 PDF）' : `文档 ${v.index.documentsIndexed ?? v.index.documents} / 页 ${v.index.pagesIndexed} / 观测 ${v.index.observationsIndexed ?? v.index.observations} / 已定位 ${v.index.anchored}`}`);
+          }
+          for (const w of v.warnings || []) L.push(`告警: ${w}`);
+        }
+        L.push(`规模: documents ${o.documents ?? '—'} / pages ${o.pages ?? '—'} / evidence ${o.evidence ?? '—'} / batches ${o.batches ?? '—'} / observations ${o.observations ?? '—'} / renders ${o.renders ?? '—'}`);
+        if (v.batches?.length) {
+          L.push('已索引批次:');
+          for (const b of v.batches.slice(0, 20)) L.push(`  ${b.batch_id} · 文档 ${b.documents} · 观测 ${b.observations} · 有锚点 ${b.anchored} · ${b.indexed_at}`);
+        }
+        L.push('边界: 证据库是独立派生索引；只定位文本锚点，不改写观测值，也不判断实验语义真值。');
+        return renderText(L);
+      }
+      if (v.action === 'get') {
+        const ob = v.observation || {};
+        L.push(`观测 ${ob.batch_id}/${ob.observation_id}: ${ob.property} = ${ob.value_standard ?? '—'} ${ob.unit_standard || ''}（样品 ${ob.sample_label || '—'}，读图估值 ${ob.is_estimated ? '是' : '否'}）`);
+        if (v.evidence) L.push(`证据锚点 ${v.evidence.evidence_id}: page ${v.evidence.page_no}, kind ${v.evidence.kind}, match ${v.evidence.match_kind}, confidence ${v.evidence.confidence}, 出现 ${v.evidence.occurrence_count} 次`);
+        else L.push('证据锚点: 无（建议人工复核）');
+        if (v.evidence?.quote) L.push(`引文: ${v.evidence.quote}`);
+        if (v.matched_text) L.push(`原文命中片段: ${v.matched_text}`);
+        if (v.context_window) L.push(`上下文: …${v.context_window}…`);
+        if (v.document) L.push(`文档: ${v.document.title || ''} | DOI ${v.document.doi || '—'} | PDF ${v.document.file_path || '—'} | 状态 ${v.document.status}`);
+        if (v.renders?.length) for (const r of v.renders) L.push(`已渲染: ${r.view} ${r.scale}x → ${r.png_path}`);
+        L.push(v.note || '');
+        return renderText(L);
+      }
+      if (v.action === 'find' || v.action === 'search') {
+        const rows = v.rows || [];
+        L.push(v.action === 'find' ? `证据库筛选: ${rows.length} 条（limit ${v.limit}）` : `全文检索 ${v.query || ''}: ${rows.length} 条`);
+        for (const r of rows.slice(0, 20)) {
+          if (v.action === 'find') L.push(`  ${r.batch_id}/${r.observation_id} | ${r.property} ${r.value_standard ?? ''} ${r.unit_standard || ''} | ${r.match_kind || '无锚点'} | p.${r.evidence_page ?? r.obs_page ?? '—'} | ${r.quote || ''}`);
+          else L.push(`  ${r.title || r.doc_id} p.${r.page_no} [${r.doc_id.slice(0, 12)}…]: ${String(r.snippet || '').replace(/\s+/g, ' ').slice(0, 280)}`);
+        }
+        if (rows.length > 20) L.push(`  …其余 ${rows.length - 20} 条省略`);
+        return renderText(L);
+      }
+      if (v.action === 'verify') {
+        L.push(`批次 ${v.batchId || '（全部已索引批次）'} 证据复核: 观测 ${v.observations}`);
+        L.push(`锚点质量: ${Object.entries(v.match_kind || {}).map(([k, n]) => `${k} ${n}`).join(' / ') || '无记录'}`);
+        L.push(`原批次 evidence_verified 与本次重定位不一致: ${v.source_verified_mismatches?.length || 0} 条；建议人工查看 ${v.review_items?.length || 0} 条（无锚点或 partial/prefix/not_found/page_only）`);
+        for (const d of v.documents || []) L.push(`  文档 ${d.doc_id.slice(0, 12)}… ${d.status} (${d.num_pages} 页) ${d.title || ''}`);
+        for (const r of (v.review_items || []).slice(0, 12)) L.push(`  待查看 ${r.batch_id}/${r.observation_id}: ${r.property} ${r.value_standard ?? ''} ${r.unit_standard || ''} → ${r.match_kind} p.${r.page_no ?? '—'}`);
+        if ((v.review_items || []).length > 12) L.push(`  …其余 ${v.review_items.length - 12} 条可用 action=find 或直接查询数据库`);
+        L.push(v.note || '');
+        return renderText(L);
+      }
+      if (v.action === 'render') {
+        L.push(`证据渲染成功: ${v.view} @ ${v.scale}x → ${v.pngPath}`);
+        L.push(`evidenceId ${v.evidenceId} | renderId ${v.renderId} | 缓存命中 ${v.cacheHit ? '是' : '否'} | ${v.width}×${v.height} px | sha256 ${v.pngSha256}`);
+        if (v.bboxNorm) L.push(`bbox_norm: ${v.bboxNorm}`);
+        L.push(v.note || '');
+        return renderText(L);
+      }
+      if (v.action === 'clear_cache') return renderText(`清理渲染缓存: 删除登记 ${v.removed} 条 / PNG ${v.removedFiles} 个 / 越界跳过 ${v.skippedOutside}\n${v.note || ''}`);
+      return renderText(JSON.stringify(v, null, 2));
+    } },
+    timeoutMs: 900000,
+    async execute(args = {}) {
+      const action = String(args.action || 'status');
+      if (!ACTIONS.includes(action)) return { error: `未知 action: ${action}`, message: `可用: ${ACTIONS.join(', ')}` };
+      try {
+        const cfg = getCfg();
+        const outputDir = path.resolve(args.outputDir ? String(args.outputDir) : cfg.outputDir);
+        const dbPath = evidenceDbPath(outputDir);
+        if (action === 'status' && !fs.existsSync(dbPath)) {
+          return { action, exists: false, dbPath, outputDir, review: reviewPayload(cfg.reviewEnabled), note: '证据库尚未建立。可先完成一次抽取（开启自动复核时自动建库），或调用 psa_evidence action=index 索引已完成批次。' };
+        }
+        if (!fs.existsSync(dbPath) && action !== 'index') return { action, error: 'evidence_db_not_found', message: `证据库不存在: ${dbPath}；请先调用 psa_evidence action=index`, dbPath };
+        const db = openEvidenceDb(dbPath);
+        try {
+          if (action === 'status') {
+            return { action, exists: true, dbPath, outputDir, schemaVersion: EVIDENCE_SCHEMA_VERSION, counts: evidenceCounts(db), overview: overviewEvidence(db), batches: evidenceBatchList(db), review: reviewPayload(cfg.reviewEnabled), note: '自动复核开关只影响之后的新抽取；手动 psa_evidence 始终可用。' };
+          }
+          if (action === 'overview') {
+            return { action, dbPath, overview: overviewEvidence(db), batches: evidenceBatchList(db), note: 'partial/prefix/not_found/page_only 越多，越需要人工回看原文。' };
+          }
+          if (action === 'index') {
+            const specs = [];
+            if (Array.isArray(args.batches)) for (const b of args.batches) if (String(b || '').trim()) specs.push(String(b).trim());
+            if (args.batch && !specs.includes(String(args.batch))) specs.push(String(args.batch));
+            const warnings = [];
+            let index;
+            if (!specs.length) {
+              index = await indexAllBatches(db, { outputDir, force: args.force === true });
+            } else {
+              const batches = [];
+              for (const spec of specs) {
+                try {
+                  const batchDir = resolveBatchDir(outputDir, spec);
+                  const r = await indexBatch(db, { batchDir, outputDir, force: args.force === true });
+                  batches.push(r);
+                  for (const w of r.warnings || []) warnings.push(`${r.batchId}: ${w}`);
+                } catch (err) { warnings.push(`${spec}: ${err?.message || err}`); }
+              }
+              index = { batches, warnings, indexed: batches.filter((b) => !b.cached && !b.skipped).length, skipped: batches.filter((b) => b.cached || b.skipped).length };
+            }
+            return { action, dbPath, outputDir, index, warnings: index.warnings || warnings, overview: overviewEvidence(db), batches: evidenceBatchList(db), note: '只读取已完成批次的 result.json 与原 PDF，写入独立证据库；未改写任何批次、PDF、金标准或 ML 数据集。' };
+          }
+          if (action === 'get') {
+            if (args.evidenceId) {
+              const ev = db.prepare('SELECT * FROM evidence WHERE evidence_id = ?').get(String(args.evidenceId));
+              if (!ev) return { action, error: 'evidence_not_found', message: `未找到证据 ${args.evidenceId}`, dbPath };
+              const obs = db.prepare('SELECT * FROM observations WHERE evidence_id = ? ORDER BY batch_id,observation_id LIMIT 1').get(ev.evidence_id);
+              const base = obs ? queryObservationEvidence(db, { batchId: obs.batch_id, observationId: obs.observation_id }) : null;
+              const doc = db.prepare('SELECT doc_id,file_path,title,doi,year,status,num_pages FROM documents WHERE doc_id=?').get(ev.doc_id);
+              return { action, dbPath, observation: base?.observation || null, evidence: { ...ev, locator: ev.locator_json ? JSON.parse(ev.locator_json) : null }, document: doc || null, matched_text: base?.matched_text || null, context_window: base?.context_window || null, renders: db.prepare('SELECT * FROM renders WHERE evidence_id=? ORDER BY created_at DESC').all(ev.evidence_id), note: base?.note || '按 evidenceId 查询证据锚点。' };
+            }
+            const r = queryObservationEvidence(db, { batchId: args.batchId || null, observationId: args.observationId });
+            if (r.error) return { action, dbPath, ...r };
+            const renders = r.evidence ? db.prepare('SELECT * FROM renders WHERE evidence_id=? ORDER BY created_at DESC').all(r.evidence.evidence_id) : [];
+            return { action, dbPath, ...r, renders };
+          }
+          if (action === 'find') {
+            const r = findEvidence(db, { batchId: args.batchId || '', doi: args.doi || '', title: args.title || '', property: args.property || '', unit: args.unit || '', limit: args.limit });
+            return { action, dbPath, ...r };
+          }
+          if (action === 'search') {
+            const r = searchText(db, { query: args.query || '', limit: args.limit, docId: args.docId || '', batchId: args.batchId || '' });
+            if (r.error) return { action, dbPath, ...r };
+            return { action, dbPath, ...r };
+          }
+          if (action === 'verify') {
+            const r = verifyEvidenceBatch(db, { batchId: args.batchId || '' });
+            return { action, dbPath, ...r };
+          }
+          if (action === 'render') {
+            const r = await renderEvidence(db, {
+              evidenceId: args.evidenceId || '', batchId: args.batchId || '', observationId: args.observationId || '',
+              view: args.view || 'auto', scale: args.scale ?? 2, paddingPx: args.paddingPx ?? 12, outputDir,
+            });
+            return { action, dbPath, ...r };
+          }
+          if (action === 'clear_cache') {
+            const days = args.olderThanDays === undefined || args.olderThanDays === null ? null : Number(args.olderThanDays);
+            const r = clearRenderCache(db, { outputDir, docId: args.docId || '', olderThanDays: Number.isFinite(days) ? days : null });
+            return { action, dbPath, ...r };
+          }
+          return { action, error: 'unknown_action', message: `未知 action: ${action}` };
+        } finally { try { db.close(); } catch { /* ignore */ } }
+      } catch (err) {
+        return { action, error: String(err?.message || err), dbPath: evidenceDbPath(args.outputDir ? String(args.outputDir) : getCfg().outputDir) };
+      }
+    },
+  };
+}
+
 function buildSchemaTool(getCfg) {
   return {
   name: 'psa_schema',
-  description: 'Show the PSA extraction data dictionary (v0.11.1 extraction-time folders, v0.11.0 formulation-component normalization, v0.10.0 rolling-ball tack): property ontology (names, canonical units, descriptions), sample/observation/document columns, structured formulation component columns and roles including derived normalization columns/statuses/rules, structured process-step schema (types, numeric fields and units), formulation-context schema (properties, units), unified test-condition schema (test types, columns, units, derived-field markers), probe test-condition schema, current extraction scopes (enabledMetrics and enabledFormulationAspects), evidence-audit schema (v0.9.0: evidence_ledger.csv columns, gates pass/pass_with_warnings/review_required, bases, numeric literal check and its limits), ML dataset (schema 1.2) columns/ID/split conventions including process_steps, formulation_context and normalized components, batch output files and extraction-time output layout, and backtest matching rules.',
+  description: 'Show the PSA extraction data dictionary (v0.13.0 local reviewable evidence database + reviewEnabled switch, v0.12.0 wide formulation rows without role, v0.11.1 extraction-time folders, v0.11.0 formulation-component normalization, v0.10.0 rolling-ball tack): property ontology (names, canonical units, descriptions), sample/observation/document columns, formulation wide-table layout (one row per formulation, fixed columns, dynamic ingredient:<name> columns, components_json detail, no role) including derived normalization fields/statuses/rules, structured process-step schema (types, numeric fields and units), formulation-context schema (properties, units), unified test-condition schema (test types, columns, units, derived-field markers), probe test-condition schema, current extraction scopes (enabledMetrics and enabledFormulationAspects), reviewEnabled setting, evidence-audit schema (v0.9.0: evidence_ledger.csv columns, gates pass/pass_with_warnings/review_required, bases, numeric literal check and its limits), local evidence database (psa_evidence.sqlite tables, anchoring match kinds, render cache, psa_evidence actions), ML dataset (schema 1.2) columns/ID/split conventions including process_steps, formulation_context and normalized components, batch output files and extraction-time output layout, and backtest matching rules.',
   parameters: { type: 'object', properties: {} },
   output: { schema: EMPTY_SCHEMA, render: (_a, v) => renderText([
     `核心性能指标本体（${v.properties?.length || 0} 个，新抽取仅输出以下指标）与输出字段说明：`,
     ...(v.properties || []).map((p) => `${p.name} (${p.unit}) — ${p.desc}`),
     '',
     `样品表列: ${(v.sampleColumns || []).join(', ')}`,
-    `配方组分表列: ${(v.componentColumns || []).join(', ')}（role 枚举: ${(v.componentRoles || []).join(', ')}）`,
+    `配方组分表（一行一个配方宽表）固定列: ${(v.componentColumns || []).join(', ')}；动态原料列前缀: ${v.ingredientColumnPrefix}（每种原料一列，最后为 components_json 明细）；不再抽取或输出 role，不按 role 拆列或拆行。`,
     `配方组分归一化派生列: ${(v.componentNormalization?.columns || []).join(', ')}；状态枚举: ${(v.componentNormalization?.statuses || []).join(' / ')}；规则: ${v.componentNormalization?.rules || ''}`,
     `工艺步骤表列（process_steps，按 batch_id+sample_id 关联样品）: ${(v.processStepColumns || []).join(', ')}`,
     `工艺步骤 step_type 枚举: ${(v.processStepTypes || []).join(', ')}；数值字段规范单位: ${Object.entries(v.processStepUnits || {}).map(([k, x]) => `${k}=${x || '无量纲/文本'}`).join(', ')}`,
@@ -596,6 +807,9 @@ function buildSchemaTool(getCfg) {
     `证据与一致性审计: schema ${v.audit?.schemaVersion}；结论枚举 ${(v.audit?.gates || []).join(' / ')}；依据枚举 ${(v.audit?.bases || []).join(' / ')}`,
     `证据台账列（evidence_ledger.csv）: ${(v.audit?.ledgerColumns || []).join(', ')}`,
     `证据审计边界: ${v.audit?.semantics || ''}`,
+    `本地可复核证据库（独立于批次与 psa_audit）: ${v.evidenceDb?.filename} schema ${v.evidenceDb?.schemaVersion}；表 ${(v.evidenceDb?.tables || []).join(', ')}；锚点 match_kind ${(v.evidenceDb?.matchKinds || []).join(' / ')}；渲染缓存目录 ${v.evidenceDb?.viewsDirname}/；工具 ${(v.evidenceDb?.actions || []).join(' / ')}`,
+    `证据库边界: ${v.evidenceDb?.semantics || ''}`,
+    `抽取后自动复核: 当前${v.review?.enabled ? '开启' : '关闭'}（默认${v.review?.default ? '开启' : '关闭'}，配置项 reviewEnabled）；${v.review?.semantics || ''}`,
     `构建标记: ${v.buildMark}`,
     `插件版本: ${v.pluginVersion}`,
     `指标范围: 当前启用 ${(v.enabledMetrics?.current || []).join(', ') || '—'}；${v.enabledMetrics?.semantics || ''}`,
@@ -608,7 +822,8 @@ function buildSchemaTool(getCfg) {
       ontologyPrompt: ONTOLOGY_PROMPT,
       sampleColumns: SAMPLE_COLUMNS,
       componentColumns: COMPONENT_COLUMNS,
-      componentRoles: COMPONENT_ROLES,
+      formulationBaseColumns: FORMULATION_BASE_COLUMNS,
+      ingredientColumnPrefix: INGREDIENT_COLUMN_PREFIX,
       componentNormalization: {
         columns: COMPONENT_NORMALIZATION_COLUMNS,
         statuses: ['complete', 'partial', 'not_normalizable'],
@@ -634,6 +849,21 @@ function buildSchemaTool(getCfg) {
         bases: ['page_text_rechecked', 'mixed_page_text_and_stored_flags', 'stored_flags_only'],
         ledgerColumns: EVIDENCE_LEDGER_COLUMNS,
         semantics: '确定性词法/结构审计，非语义真值或实验有效性判断；有页文本时重定位引文并检查数字字面出现，无页文本时 not_rechecked 只复查存储标记；审计结果不修改抽取值，不进入回测或 ML 数据集特征',
+      },
+      evidenceDb: {
+        filename: EVIDENCE_DB_FILENAME, schemaVersion: EVIDENCE_SCHEMA_VERSION, viewsDirname: EVIDENCE_VIEWS_DIRNAME,
+        tables: ['batches', 'batch_docs', 'documents', 'pages', 'pages_fts', 'evidence', 'observations', 'renders'],
+        matchKinds: ['exact', 'partial', 'prefix', 'not_found', 'page_only'],
+        actions: ['status', 'index', 'overview', 'get', 'find', 'search', 'verify', 'render', 'clear_cache'],
+        anchoring: '证据引文先在原文页定位（归一化后忽略大小写/空白/标点/全半角差异）；miss 时尝试相邻页并把实际页写入 locator.page_adjusted_from。完整命中为 exact，带上下文的长引文或部分重合为 partial，很短引文为 prefix，只有页码为 page_only，完全未找到为 not_found。锚点保存页码、start_off/end_off、quote_norm、occurrence_count、confidence 与 locator_json；同一证据可被多观测共享，重索引幂等。',
+        renderPolicy: 'view=auto 仅对 figure/table 且存在合法 bbox_norm 的证据裁剪，否则整页；crop 无 bbox 明确报错；scale 限制 1–5；PNG 为 evidence_views/ 下可重建派生物，renderId 由 evidenceId、view、scale、bbox_norm 与 rendererVersion 计算；PDF 字节哈希与索引不一致时拒绝渲染；clear_cache 只删除本库登记且位于 evidence_views/ 的 PNG。',
+        semantics: '本地复核辅助：只定位/展示原 PDF 文本与图表，不修改观测、原始 PDF、批次、金标准或 ML 数据集；不判断语义真值或实验有效性，partial/prefix/not_found/page_only 与无锚点均需人工回看原文。',
+      },
+      review: {
+        ...reviewPayload(getCfg().reviewEnabled),
+        storage: '插件配置 reviewEnabled（默认 true）；在侧栏「压敏胶指标」面板或插件详情页「压敏胶抓取指标」卡片的「抽取后自动复核」开关设置',
+        route: `GET/POST ${METRICS_ROUTE_PATH}（GET 的 review.{enabled,default,label,description}；POST 可单独或与 enabledMetrics/enabledFormulationAspects 一起提交 {reviewEnabled:boolean}）`,
+        semantics: '只影响之后的新抽取：开启则抽取完成后自动索引本批次证据并做锚点复核，关闭则跳过；不改写已有批次或结果，手动 psa_evidence 仍可用；自动复核失败不回滚抽取。',
       },
       buildMark: BUILD_MARK,
       pluginVersion: PLUGIN_VERSION,
@@ -678,7 +908,7 @@ function buildSchemaTool(getCfg) {
         '非物理负值金标准（Mn/Mw/PDI/Gp/Gpp/剥离/初粘/时间等 < 0）剔除出有效分母；tg/td 等负温度保留',
         '样品标签不可直接比对（金标准为内部编号 001-1 等）；样品级命中经“命中观测→金标准 sample_id”间接统计',
         '样品编号为批次内短号：F001… 为配方抽取建立的样品，U001… 为仅由观测标签自动补建的样品；跨批次可能重复，须与 batch_id 联合使用',
-        '配方组分为长表（一行一个组分），按 batch_id + sample_id 关联 samples；原始 amount_value 仅在原文为单一明确数值时填写，范围/比例/未报告为空并保留 amount_text，原始用量不改、不补造、不强制补足100%。派生 normalized_fraction 仅对同一样品+同一计量单位族+同一 basis 的组归一为 0–1（组内合计为1）；normalization_status=complete（覆盖全部结构化组分）/partial（仅覆盖一组）/not_normalizable（normalized_fraction 为空，原因见 normalization_note）；归一化列不参与配方指纹与 component_uid，不改变观测值或回测',
+        '配方组分为一行一个配方的宽表（v0.12.0 起），按 batch_id + sample_id 关联 samples；固定列 batch_id/sample_id/sample_label/component_count，随后每种原料一列 ingredient:<原料名>（同名多次加入在同格用分号加空格连接，单元格为用量+单位+可选[basis] 的展示文本），最后一列 components_json 保存该行所有组分的结构化明细（name/amount_value/amount_text/unit/basis/note + 归一化字段）。不抽取、不要求、不输出 role。原始 amount_value 仅在原文为单一明确数值时填写，范围/比例/未报告为空并保留 amount_text，原始用量不改、不补造、不强制补足100%。明细中的派生 normalized_fraction 仅对同一样品+同一计量单位族+同一 basis 的组归一为 0–1（组内合计为1）；normalization_status=complete（覆盖全部结构化组分）/partial（仅覆盖一组）/not_normalizable（normalized_fraction 为空，原因见 normalization_note）；归一化字段不参与配方指纹与 component_uid，不改变观测值或回测；ML 数据集 components.csv 仍为每组分一行的下游建模特征长表，但不含 role',
         '结构化工艺步骤（process_steps）与配方上下文（formulation_context）是样品级长表：批次内通过 batch_id+sample_id 关联 samples，ML 数据集中通过 sample_uid 关联 samples/dataset（并带 group_id/split）；一条一步/一条一属性，不做步骤合并或跨样品补全；数值仅原文明确报告且单位可规范化时填写，否则留空，原文 value_text/operation 与 evidence_quote/evidence_page/evidence_verified 保留；它们不改变性能观测主值、不替代结构化配方组分、不进入回测匹配',
         '性能关联顺序：exact（规范化标签相等）→ alias（无歧义的代码别名）→ llm_matched（模型按配方/工艺/上下文确认）→ auto_created（保留原标签并另建 U 样品）；observations.sample_label_original 保留原始标签',
         '配方条件范围（enabledFormulationAspects）：components / process_steps / formulation_context 可独立启停，默认三项全开，空数组合法（仅性能抽取）；关闭项不进提示、结果与缓存，样品标签/体系/测试条件/基材仍保留；不改写已有批次与 ML 数据集',
@@ -698,6 +928,7 @@ export function apply(ctx, config = {}) {
     buildBacktestTool(getCfg),
     buildExportTool(getCfg),
     buildAuditTool(getCfg),
+    buildEvidenceTool(getCfg),
     buildDatasetTool(getCfg),
     buildSchemaTool(getCfg),
   ];

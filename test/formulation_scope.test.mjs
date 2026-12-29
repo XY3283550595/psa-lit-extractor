@@ -370,9 +370,12 @@ test('end-to-end: disabled formulation aspects never prompt, persist, export, or
     const header = sampleCsv[0];
     assert.equal(sampleCsv[1][header.indexOf('components_json')].includes('butyl acrylate'), true);
     assert.equal(sampleCsv[1][header.indexOf('components_json')], (sampleCsv[1][header.indexOf('components_json')]));
-    for (const [file, rows] of [['components.csv', 3], ['process_steps.csv', 1], ['formulation_context.csv', 1]]) {
+    for (const [file, rows] of [['components.csv', 2], ['process_steps.csv', 1], ['formulation_context.csv', 1]]) {
       assert.equal(parseCsv(fs.readFileSync(path.join(first.batchDir, file), 'utf8')).length, rows, file);
     }
+    const wideComponents = parseCsv(fs.readFileSync(path.join(first.batchDir, 'components.csv'), 'utf8'));
+    assert.match(wideComponents[1][wideComponents[0].indexOf('ingredient:butyl acrylate')], /^90 wt%/);
+    assert.equal(wideComponents[0].includes('role'), false);
 
     const cfg2 = { ...cfg, enabledFormulationAspects: ['components', 'process_steps'] };
     const second = await runExtraction({ cfg: cfg2, args: { paths: [pdfFile], _llm: llm, cache: true }, batchOverride: 'SCOPE-E2E-PROCESS', log: () => {} });

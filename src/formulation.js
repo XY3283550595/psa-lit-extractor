@@ -2,16 +2,14 @@
 // Pure helpers only: safe to unit-test without an LLM or filesystem.
 import { normLabel } from './util.js';
 
-export const COMPONENT_ROLES = [
-  'monomer', 'polymer', 'tackifier', 'plasticizer', 'crosslinker', 'initiator',
-  'catalyst', 'surfactant', 'solvent', 'additive', 'other', 'unknown',
-];
-
-export const COMPONENT_COLUMNS = [
-  'batch_id', 'sample_id', 'component_index', 'name', 'role', 'amount_value', 'amount_text',
-  'unit', 'basis', 'note',
-  'normalized_fraction', 'normalization_type', 'normalization_group', 'normalization_status', 'normalization_note',
-];
+// v0.12.0: a formulation is ONE row. Fixed columns identify the sample/formula and its
+// component count; each distinct ingredient name then gets one `ingredient:<name>` column,
+// and `components_json` keeps the detailed numeric (raw + normalized) component array.
+// Roles are deliberately not extracted or emitted.
+export const FORMULATION_BASE_COLUMNS = ['batch_id', 'sample_id', 'sample_label', 'component_count'];
+export const INGREDIENT_COLUMN_PREFIX = 'ingredient:';
+export const COMPONENT_JSON_COLUMN = 'components_json';
+export const COMPONENT_COLUMNS = [...FORMULATION_BASE_COLUMNS, COMPONENT_JSON_COLUMN];
 
 // Derived-only columns (v0.11.0). Raw amount_value/amount_text/unit/basis are never rewritten;
 // these fields are recomputed deterministically from the structured component rows.
@@ -23,26 +21,6 @@ function asText(v, max = 500) {
   if (v === null || v === undefined) return '';
   const s = String(v).trim();
   return s.length > max ? s.slice(0, max) : s;
-}
-
-// The model is asked for the short controlled role names, but scientific papers and models
-// sometimes return synonyms (including Chinese names). Fold those into a small stable enum.
-export function normalizeComponentRole(role) {
-  const raw = asText(role, 80);
-  if (!raw) return 'unknown';
-  if (COMPONENT_ROLES.includes(raw.toLowerCase())) return raw.toLowerCase();
-  if (/增粘|增黏|tackif/i.test(raw)) return 'tackifier';
-  if (/增塑|plasticiz/i.test(raw)) return 'plasticizer';
-  if (/交联|固化剂|crosslink|curing agent/i.test(raw)) return 'crosslinker';
-  if (/引发|initiator/i.test(raw)) return 'initiator';
-  if (/催化|catalyst/i.test(raw)) return 'catalyst';
-  if (/表面活性|乳化|surfactant|emulsifier/i.test(raw)) return 'surfactant';
-  if (/溶剂|稀释剂|solvent|diluent|去离子水|蒸馏水|超纯水|纯水|^水$|^water$/i.test(raw)) return 'solvent';
-  if (/单体|monomer|comonomer/i.test(raw)) return 'monomer';
-  if (/预聚|聚合物|低聚物|大分子单体|多元醇|成膜树脂|基体树脂|polymer|prepolymer|oligomer|macromonomer|polyol|binder/i.test(raw)) return 'polymer';
-  if (/助剂|填料|增强|抗氧|阻聚|链转移|流平|消泡|润湿|增稠|additive|filler|reinforc|stabilizer|inhibitor|chain transfer|wax/i.test(raw)) return 'additive';
-  if (/其他|其它|other/i.test(raw)) return 'other';
-  return 'other';
 }
 
 // Presentation-only unit aliases. No numeric conversion happens here; amount remains in the
@@ -161,7 +139,7 @@ export function applyFormulationNormalization(components, sampleId = '') {
     groups.get(key).push(i);
   });
   const result = rows.map((r) => ({
-    ...r.base,
+    ...(() => { const { role: _legacyRole, ...rest } = r.base; return rest; })(),
     normalized_fraction: null,
     normalization_type: '',
     normalization_group: '',
@@ -238,7 +216,6 @@ export function normalizeComponent(raw) {
   const amountValue = parseAmountNumber(raw.amount_value ?? rawAmount);
   return {
     name,
-    role: normalizeComponentRole(raw.role ?? raw.type),
     amount_value: amountValue,
     amount_text: amountText || (amountValue !== null ? String(amountValue) : ''),
     unit: normalizeComponentUnit(raw.unit),
@@ -254,8 +231,8 @@ export function normalizeComponents(raw) {
   for (const item of raw) {
     const c = normalizeComponent(item);
     if (!c) continue;
-    const key = [normLabel(c.name), c.role, normLabel(c.amount_text), c.unit.toLowerCase(), normLabel(c.basis)].join('|');
-    const prev = out.find((c) => [normLabel(c.name), c.role, normLabel(c.amount_text), c.unit.toLowerCase(), normLabel(c.basis)].join('|') === key);
+    const key = [normLabel(c.name), normLabel(c.amount_text), c.unit.toLowerCase(), normLabel(c.basis)].join('|');
+    const prev = out.find((c) => [normLabel(c.name), normLabel(c.amount_text), c.unit.toLowerCase(), normLabel(c.basis)].join('|') === key);
     if (prev) {
       if (!prev.basis && c.basis) prev.basis = c.basis;
       if (!prev.note && c.note) prev.note = c.note;
@@ -274,7 +251,7 @@ export function mergeComponents(existing, incoming) {
   const byKey = new Map();
   for (const c of [...(existing || []), ...(incoming || [])]) {
     if (!c || !c.name) continue;
-    const key = [normLabel(c.name), c.role, normLabel(c.amount_text), String(c.unit || '').toLowerCase(), normLabel(c.basis)].join('|');
+    const key = [normLabel(c.name), normLabel(c.amount_text), String(c.unit || '').toLowerCase(), normLabel(c.basis)].join('|');
     const prev = byKey.get(key);
     if (!prev) {
       const copy = { ...c };
@@ -284,6 +261,114 @@ export function mergeComponents(existing, incoming) {
       if (!prev.basis && c.basis) prev.basis = c.basis;
       if (!prev.note && c.note) prev.note = c.note;
     }
+  }
+  return out;
+}
+
+// Canonical detailed component payload embedded in samples.components_json and in the
+// components_json cell of the one-row-per-formulation table. No role field is emitted.
+export function componentDetail(c) {
+  const src = c && typeof c === 'object' ? c : {};
+  return {
+    name: asText(src.name, 120),
+    amount_value: parseAmountNumber(src.amount_value),
+    amount_text: asText(src.amount_text, 80),
+    unit: normalizeComponentUnit(src.unit),
+    basis: asText(src.basis, 160),
+    note: asText(src.note, 300),
+    normalized_fraction: Number.isFinite(Number(src.normalized_fraction)) && src.normalized_fraction !== '' && src.normalized_fraction !== null && src.normalized_fraction !== undefined
+      ? Number(src.normalized_fraction) : null,
+    normalization_type: asText(src.normalization_type, 80),
+    normalization_group: asText(src.normalization_group, 120),
+    normalization_status: asText(src.normalization_status, 40) || 'not_normalizable',
+    normalization_note: asText(src.normalization_note, 500),
+  };
+}
+
+export function ingredientColumnName(name) {
+  return `${INGREDIENT_COLUMN_PREFIX}${asText(name, 120)}`;
+}
+
+// Human-readable content of an ingredient cell: raw reported amount + unit (+ basis when
+// reported). Raw numeric/text fields remain untouched and machine-readable in components_json.
+export function formatComponentAmount(c) {
+  const src = c && typeof c === 'object' ? c : {};
+  let amount = asText(src.amount_text, 80);
+  if (!amount && src.amount_value !== null && src.amount_value !== undefined && src.amount_value !== '') amount = String(src.amount_value);
+  if (!amount) return '';
+  const unit = asText(src.unit, 40);
+  if (unit) {
+    const escaped = unit.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    if (!new RegExp(`(?:^|[\\s/])${escaped}$`, 'i').test(amount)) amount += ` ${unit}`;
+  }
+  const basis = asText(src.basis, 160);
+  if (basis) amount += ` [${basis}]`;
+  return amount;
+}
+
+// Build ONE wide row for ONE formulation/sample. All components of the same recipe stay
+// together in this row; repeated additions of the same ingredient join their cell with '; '.
+export function buildFormulationRow(sample, components) {
+  const s = sample && typeof sample === 'object' ? sample : {};
+  const details = (Array.isArray(components) ? components : [])
+    .filter((c) => c && asText(c.name, 120))
+    .map(componentDetail);
+  const row = {
+    batch_id: s.batch_id || s.batchId || '',
+    sample_id: s.sample_id || '',
+    sample_label: s.sample_label || '',
+    component_count: details.length,
+  };
+  for (const c of details) {
+    const col = ingredientColumnName(c.name);
+    const value = formatComponentAmount(c);
+    if (!value) continue;
+    row[col] = row[col] ? `${row[col]}; ${value}` : value;
+  }
+  row[COMPONENT_JSON_COLUMN] = JSON.stringify(details);
+  return row;
+}
+
+// Columns for the wide formulation table: fixed identity columns, one ingredient column per
+// distinct reported ingredient name (first-appearance order), then the detailed JSON column.
+export function formulationColumns(rows) {
+  const cols = [...FORMULATION_BASE_COLUMNS];
+  const seen = new Set(cols);
+  for (const row of rows || []) {
+    for (const key of Object.keys(row || {})) {
+      if (!key.startsWith(INGREDIENT_COLUMN_PREFIX) || seen.has(key)) continue;
+      seen.add(key);
+      cols.push(key);
+    }
+  }
+  cols.push(COMPONENT_JSON_COLUMN);
+  return cols;
+}
+
+// Accept either the current wide rows (one per formulation) or legacy long rows (one per
+// component) and return detailed component records carrying batch_id/sample_id/component_index.
+export function expandFormulationRows(rows) {
+  const out = [];
+  for (const row of Array.isArray(rows) ? rows : []) {
+    if (!row || typeof row !== 'object') continue;
+    if (!Object.prototype.hasOwnProperty.call(row, COMPONENT_JSON_COLUMN)) {
+      out.push({ ...row });
+      continue;
+    }
+    let list = [];
+    if (Array.isArray(row[COMPONENT_JSON_COLUMN])) list = row[COMPONENT_JSON_COLUMN];
+    else {
+      try { list = JSON.parse(row[COMPONENT_JSON_COLUMN] || '[]'); } catch { list = []; }
+    }
+    (Array.isArray(list) ? list : []).forEach((c, i) => {
+      const { role: _legacyRole, ...rest } = c && typeof c === 'object' ? c : {};
+      out.push({
+        ...rest,
+        batch_id: row.batch_id || '',
+        sample_id: row.sample_id || '',
+        component_index: i + 1,
+      });
+    });
   }
   return out;
 }

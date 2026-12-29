@@ -4,24 +4,18 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {
-  COMPONENT_COLUMNS, COMPONENT_ROLES, labelAliasCandidates, mergeComponents,
-  normalizeComponent, normalizeComponentRole, normalizeComponentUnit, normalizeComponents,
+  COMPONENT_COLUMNS, buildFormulationRow, expandFormulationRows, formulationColumns,
+  labelAliasCandidates, mergeComponents, normalizeComponent, normalizeComponentUnit, normalizeComponents,
   parseAmountNumber, resolveSampleLabel,
 } from '../src/formulation.js';
 import { assignIds, runExtraction } from '../src/extract.js';
 import { OBS_SYSTEM, RECONCILE_SYSTEM, SAMPLE_SYSTEM } from '../src/prompts.js';
 import { parseCsv, PLUGIN_VERSION, BUILD_MARK } from '../src/util.js';
 
-test('formulation: controlled roles and display-only unit normalization', () => {
-  assert.ok(COMPONENT_ROLES.includes('monomer'));
-  assert.ok(COMPONENT_ROLES.includes('crosslinker'));
-  assert.equal(normalizeComponentRole('增粘树脂'), 'tackifier');
-  assert.equal(normalizeComponentRole('交联剂'), 'crosslinker');
-  assert.equal(normalizeComponentRole('光引发剂'), 'initiator');
-  assert.equal(normalizeComponentRole('丙烯酸丁酯单体'), 'monomer');
-  assert.equal(normalizeComponentRole('去离子水'), 'solvent');
-  assert.equal(normalizeComponentRole('unknown thing'), 'other');
-  assert.equal(normalizeComponentRole(''), 'unknown');
+test('formulation: no role classification, display-only unit normalization', () => {
+  assert.equal(COMPONENT_COLUMNS.includes('role'), false);
+  const c = normalizeComponent({ name: 'HDDA', role: 'crosslinker', amount: '0.1', unit: 'phr' });
+  assert.equal('role' in c, false, 'legacy/model-supplied role is ignored');
   assert.equal(normalizeComponentUnit('wt. %'), 'wt%');
   assert.equal(normalizeComponentUnit('质量分数%'), 'wt%');
   assert.equal(normalizeComponentUnit('mol %'), 'mol%');
@@ -64,7 +58,7 @@ test('formulation: component normalization drops nameless rows, dedupes, and mer
   assert.equal(hdda.amount_value, 0.1);
   assert.equal(hdda.amount_text, '0.1');
   const tackifier = rows.find((c) => c.name === 'Tackifier');
-  assert.equal(tackifier.role, 'tackifier');
+  assert.equal('role' in tackifier, false);
   assert.equal(tackifier.amount_value, null);
   assert.equal(tackifier.amount_text, '2–5');
   assert.equal(rows.find((c) => c.name === 'HDDA').note, 'internal crosslinker', 'duplicate in one chunk fills the missing note');
@@ -88,7 +82,7 @@ test('formulation: alias candidates and resolution match exact labels without PS
   assert.equal(resolveSampleLabel('', samples), null);
 });
 
-test('assignIds: short F/U/O identifiers, component long table, and original labels survive', () => {
+test('assignIds: short F/U/O identifiers, one row per formulation, and original labels survive', () => {
   const result = {
     batchId: 'NB-261225-120000', createdAt: '2026-12-25 12:00:00',
     docs: [
@@ -122,10 +116,12 @@ test('assignIds: short F/U/O identifiers, component long table, and original lab
   assert.equal(result.samples[1].component_count, 0);
   assert.equal(result.samples[0].aliases, 'PSA-1 (control)');
   assert.equal(JSON.parse(result.samples[0].components_json)[0].name, '2-EHA');
+  assert.equal('role' in JSON.parse(result.samples[0].components_json)[0], false);
   assert.equal(result.components.length, 1);
-  assert.deepEqual(Object.keys(result.components[0]), COMPONENT_COLUMNS);
+  assert.deepEqual(Object.keys(result.components[0]), formulationColumns(result.components));
   assert.equal(result.components[0].sample_id, 'F001');
-  assert.equal(result.components[0].component_index, 1);
+  assert.equal(result.components[0].component_count, 1);
+  assert.equal(result.components[0].component_index, undefined);
   assert.equal(result.observations[0].sample_id, 'F001');
   assert.equal(result.observations[1].sample_id, 'U001');
   assert.equal(result.observations[2].sample_id, 'F002');
@@ -240,6 +236,7 @@ test('end-to-end: components, exact/alias/semantic/auto links export and reload 
     assert.equal(first.counts.samples, 2, JSON.stringify(first.samples.map((s) => [s.sample_id, s.sample_label, s.sample_role, s.aliases])));
     assert.equal(first.counts.observations, 4);
     assert.equal(first.counts.components, 2);
+    assert.equal(first.counts.formulationRows, 1);
     assert.deepEqual(first.samples.map((s) => [s.sample_id, s.sample_label, s.sample_role, s.component_count]), [
       ['F001', 'PSA-1', 'formulation', 2],
       ['U001', 'PSA-9', 'auto_created', 0],
@@ -252,15 +249,28 @@ test('end-to-end: components, exact/alias/semantic/auto links export and reload 
       ['O004', 'U001', 'PSA-9', 'PSA-9', 'auto_created'],
     ]);
     assert.ok(first.observations.every((o) => o.evidence_verified === true));
-    assert.equal(first.components.length, 2);
-    assert.deepEqual(first.components.map((c) => [c.sample_id, c.component_index, c.name, c.role, c.amount_value, c.unit]), [
-      ['F001', 1, 'butyl acrylate', 'monomer', 90, 'wt%'],
-      ['F001', 2, 'acrylic acid', 'monomer', 10, 'wt%'],
+    assert.equal(first.components.length, 1, 'the two ingredients share one formulation row');
+    assert.deepEqual(first.components.map((c) => [c.sample_id, c.sample_label, c.component_count]), [['F001', 'PSA-1', 2]]);
+    assert.deepEqual(Object.keys(first.components[0]), formulationColumns(first.components));
+    assert.match(first.components[0]['ingredient:butyl acrylate'], /^90 wt%/);
+    assert.match(first.components[0]['ingredient:acrylic acid'], /^10 wt%/);
+    const wideDetails = JSON.parse(first.components[0].components_json);
+    assert.deepEqual(wideDetails.map((c) => [c.name, c.amount_value, c.unit, c.normalized_fraction]), [
+      ['butyl acrylate', 90, 'wt%', 0.9],
+      ['acrylic acid', 10, 'wt%', 0.1],
     ]);
+    assert.ok(wideDetails.every((c) => !('role' in c)));
+    assert.deepEqual(expandFormulationRows(first.components).map((c) => c.name), ['butyl acrylate', 'acrylic acid']);
     assert.equal(first.files.includes('components.csv'), true);
     const componentsCsv = parseCsv(fs.readFileSync(path.join(first.batchDir, 'components.csv'), 'utf8'));
-    assert.deepEqual(componentsCsv[0], COMPONENT_COLUMNS);
-    assert.equal(componentsCsv.length, 3);
+    assert.deepEqual(componentsCsv[0], formulationColumns(first.components));
+    assert.equal(componentsCsv.length, 2, 'header + exactly one row for the one formulation');
+    const compHeader = componentsCsv[0];
+    const compRow = componentsCsv[1];
+    assert.equal(compRow[compHeader.indexOf('sample_id')], 'F001');
+    assert.equal(compRow[compHeader.indexOf('component_count')], '2');
+    assert.match(compRow[compHeader.indexOf('ingredient:butyl acrylate')], /^90 wt%/);
+    assert.equal(compHeader.some((h) => h === 'role' || h.includes(':monomer')), false);
     const samplesCsv = parseCsv(fs.readFileSync(path.join(first.batchDir, 'samples.csv'), 'utf8'));
     const sampleHeader = samplesCsv[0];
     assert.ok(sampleHeader.indexOf('aliases') > sampleHeader.indexOf('sample_label'));
@@ -274,14 +284,15 @@ test('end-to-end: components, exact/alias/semantic/auto links export and reload 
     if (sqlite && first.files.includes('PSA_FORM-E2E.sqlite')) {
       const db = new sqlite.DatabaseSync(path.join(first.batchDir, 'PSA_FORM-E2E.sqlite'), { readOnly: true });
       try {
-        assert.equal(db.prepare('SELECT COUNT(*) AS c FROM components').get().c, 2);
-        const rows = db.prepare('SELECT s.sample_id, s.sample_label, s.sample_role, c.name, c.role, c.amount_value, c.unit FROM samples s LEFT JOIN components c ON c.sample_id = s.sample_id ORDER BY s.sample_id, c.component_index').all();
-        assert.equal(rows.length, 3);
-        assert.equal(rows[0].sample_role, 'formulation');
-        assert.equal(rows[0].name, 'butyl acrylate');
-        assert.equal(rows[0].amount_value, 90);
-        assert.equal(rows[2].sample_role, 'auto_created');
-        assert.equal(rows[2].name, null);
+        assert.equal(db.prepare('SELECT COUNT(*) AS c FROM components').get().c, 1);
+        const rows = db.prepare('SELECT c.sample_id, c.sample_label, c.component_count, c."ingredient:butyl acrylate" AS ba, c."ingredient:acrylic acid" AS aa, c.components_json FROM components c').all();
+        assert.equal(rows.length, 1);
+        assert.equal(rows[0].sample_id, 'F001');
+        assert.equal(rows[0].sample_label, 'PSA-1');
+        assert.equal(rows[0].component_count, 2);
+        assert.match(rows[0].ba, /^90 wt%/);
+        assert.match(rows[0].aa, /^10 wt%/);
+        assert.equal(JSON.parse(rows[0].components_json)[0].name, 'butyl acrylate');
         assert.equal(db.prepare('SELECT COUNT(*) AS c FROM observations WHERE link_status = ?').get('llm_matched').c, 1);
         assert.equal(db.prepare("SELECT COUNT(*) AS c FROM observations WHERE sample_label_original = 'PSA-1 (control)' AND link_status = 'alias'").get().c, 1);
       } finally { db.close(); }
@@ -313,6 +324,7 @@ test('end-to-end: components, exact/alias/semantic/auto links export and reload 
     assert.equal(warm.counts.samples, 2);
     assert.equal(warm.counts.observations, 4);
     assert.equal(warm.counts.components, 2);
+    assert.equal(warm.counts.formulationRows, 1);
     assert.deepEqual(warm.samples.map((s) => [s.sample_id, s.sample_label, s.sample_role, s.component_count]), [
       ['F001', 'PSA-1', 'formulation', 2],
       ['U001', 'PSA-9', 'auto_created', 0],
@@ -324,7 +336,8 @@ test('end-to-end: components, exact/alias/semantic/auto links export and reload 
       ['O004', 'U001', 'auto_created'],
     ]);
     assert.equal(warm.samples[0].aliases, 'PSA-1 (control); crosslinked adhesive with 0.1 wt% HDDA');
-    assert.equal(warm.components.length, 2);
+    assert.equal(warm.components.length, 1);
+    assert.deepEqual(Object.keys(warm.components[0]), formulationColumns(warm.components));
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }

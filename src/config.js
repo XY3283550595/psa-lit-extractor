@@ -54,6 +54,9 @@ export const Config = z.object({
   enabledFormulationAspects: z.array(z.string()).default([...ALL_FORMULATION_ASPECTS])
     .description('本次允许抽取的配方条件：配方组分（components）/ 工艺步骤（process_steps）/ 配方性质（formulation_context，含固含量、黏度、pH、Tg 等）。默认全开，可全部关闭做纯性能抽取；关闭项不进入提示与结果，样品标签与测试条件原文仍保留用于性能关联。')
     .volatile(),
+  reviewEnabled: z.boolean().default(true)
+    .description('抽取后自动复核（默认开启）：新抽取完成后自动写入本地证据库，把每条观测的原文锚点重新定位到 PDF 文本层并生成复核统计。关闭后仅跳过本次自动复核，不改变抽取内容、观测值或导出文件；仍可手动调用 psa_evidence。可在侧栏「压敏胶指标」或插件详情页的前端开关中修改。')
+    .volatile(),
   apiKey: z.string().default('')
     .description('DeepSeek API Key（以 sk- 开头）。留空时若 llmBackend=auto 会改用当前对话所用的模型（不消耗 API Key）；也可用环境变量 DEEPSEEK_API_KEY。')
     .volatile(),
@@ -140,6 +143,7 @@ export const Config = z.object({
 export const DEFAULTS = {
   enabledMetrics: [...ALL_METRICS],
   enabledFormulationAspects: [...ALL_FORMULATION_ASPECTS],
+  reviewEnabled: true,
   apiKey: '', apiBase: 'https://api.deepseek.com', model: 'deepseek-chat', llmBackend: 'auto',
   harnessProvider: '', harnessModel: '', zoteroDataDir: DEFAULT_ZOTERO_DIR, pdfDir: DEFAULT_PDF_DIR,
   outputDir: DEFAULT_OUTPUT_DIR, groundTruthDir: DEFAULT_GROUND_TRUTH_DIR,
@@ -176,6 +180,7 @@ export function readConfig(section = {}) {
   out.temperature = Number.isFinite(Number(out.temperature)) ? Number(out.temperature) : DEFAULTS.temperature;
   out.enabledMetrics = normalizeEnabledMetrics(out.enabledMetrics);
   out.enabledFormulationAspects = normalizeEnabledFormulationAspects(out.enabledFormulationAspects);
+  out.reviewEnabled = out.reviewEnabled !== false && out.reviewEnabled !== 'false';
   Object.assign(out, EXTRACTION_TUNING);
   return out;
 }

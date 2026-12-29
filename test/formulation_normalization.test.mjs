@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import {
-  applyFormulationNormalization, COMPONENT_COLUMNS, COMPONENT_NORMALIZATION_COLUMNS,
+  applyFormulationNormalization, COMPONENT_COLUMNS, COMPONENT_NORMALIZATION_COLUMNS, formulationColumns,
 } from '../src/formulation.js';
 import { assignIds } from '../src/extract.js';
 import { BATCH_FILES, writeBatchFiles } from '../src/export.js';
@@ -246,7 +246,8 @@ test('formulation normalization: missing, negative, zero-total, singleton and no
   assert.ok(nonComposition[1].normalization_note.includes('无法确认可加性'));
 
   assert.deepEqual(applyFormulationNormalization([], 'F000'), []);
-  assert.equal(COMPONENT_COLUMNS.filter((c) => COMPONENT_NORMALIZATION_COLUMNS.includes(c)).length, 5);
+  assert.equal(COMPONENT_COLUMNS.filter((c) => COMPONENT_NORMALIZATION_COLUMNS.includes(c)).length, 0,
+    'wide table keeps derived fields inside each recipe row components_json, not as flat per-component columns');
 });
 
 test('assignIds: new extraction stores derived normalization on components, components_json and counts', () => {
@@ -265,18 +266,22 @@ test('assignIds: new extraction stores derived normalization on components, comp
     }],
   };
   assignIds(result);
-  assert.equal(result.components.length, 2);
-  assert.deepEqual(Object.keys(result.components[0]), COMPONENT_COLUMNS);
-  assert.deepEqual(result.components.map((c) => c.normalized_fraction), [0.8, 0.2]);
-  assert.ok(result.components.every((c) => c.normalization_status === 'complete' && c.normalization_type === 'wt_percent_share'));
-  assert.equal(result.components[0].normalization_group, 'F001:G1');
-  assert.equal(result.components[0].amount_value, 80);
-  assert.equal(result.components[0].unit, 'wt%');
+  assert.equal(result.components.length, 1, 'one formulation stays in one row');
+  assert.deepEqual(Object.keys(result.components[0]), formulationColumns(result.components));
+  assert.equal(result.components[0].component_count, 2);
+  assert.equal(result.components[0]['ingredient:BA'], '80 wt% [total monomers]');
+  assert.equal(result.components[0]['ingredient:AA'], '20 wt% [total monomers]');
+  const rowDetails = JSON.parse(result.components[0].components_json);
+  assert.deepEqual(rowDetails.map((c) => c.normalized_fraction), [0.8, 0.2]);
+  assert.ok(rowDetails.every((c) => c.normalization_status === 'complete' && c.normalization_type === 'wt_percent_share' && !('role' in c)));
+  assert.equal(rowDetails[0].normalization_group, 'F001:G1');
+  assert.equal(rowDetails[0].amount_value, 80);
+  assert.equal(rowDetails[0].unit, 'wt%');
   const embedded = JSON.parse(result.samples[0].components_json);
   assert.deepEqual(embedded.map((c) => c.normalized_fraction), [0.8, 0.2]);
   assert.ok(embedded.every((c) => c.normalization_status === 'complete'));
   assert.equal(result.samples[0].component_count, 2);
-  const real = result.components.every((c) => (c.normalization_note || '').length > 0);
+  const real = rowDetails.every((c) => (c.normalization_note || '').length > 0);
   assert.ok(real);
 });
 
@@ -301,23 +306,26 @@ test('export: a legacy batch without stored normalization is derived into CSV, E
 
     const written = writeBatchFiles(batchDir, JSON.parse(before), () => {});
     assert.equal(written.counts.components, 2);
+    assert.equal(written.counts.formulationRows, 1);
     assert.equal(written.counts.normalizedComponents, 2);
     assert.equal(written.counts.completeNormalizationGroups, 1);
     assert.equal(written.counts.partialNormalizationGroups, 0);
 
-    // components.csv: derived header + values while raw amount columns stay verbatim.
+    // components.csv: one row for the one formulation; per-component raw + derived fields live in components_json.
     const compCsvPath = path.join(batchDir, 'components.csv');
     const compMatrix = parseCsv(fs.readFileSync(compCsvPath, 'utf8'));
-    assert.deepEqual(compMatrix[0], COMPONENT_COLUMNS);
-    assert.deepEqual(COMPONENT_COLUMNS.slice(-5), COMPONENT_NORMALIZATION_COLUMNS);
+    assert.deepEqual(compMatrix[0], ['batch_id', 'sample_id', 'sample_label', 'component_count', 'ingredient:BA', 'ingredient:AA', 'components_json']);
+    assert.equal(compMatrix.length, 2, 'header + one recipe row');
     const compRows = csvObjects(compCsvPath);
-    assert.equal(compRows.length, 2);
-    assert.equal(compRows[0].amount_value, '80');
-    assert.equal(compRows[0].amount_text, '80 wt%');
-    assert.equal(compRows[0].unit, 'wt%');
-    assert.equal(compRows[0].normalized_fraction, '0.8');
-    assert.equal(compRows[1].normalized_fraction, '0.2');
-    assert.ok(compRows.every((r) => r.normalization_status === 'complete' && r.normalization_type === 'wt_percent_share' && r.normalization_group === 'F001:G1'));
+    assert.equal(compRows.length, 1);
+    assert.equal(compRows[0].component_count, '2');
+    assert.equal(compRows[0]['ingredient:BA'], '80 wt% [total monomers]');
+    const detailRows = JSON.parse(compRows[0].components_json);
+    assert.deepEqual(detailRows.map((r) => [r.amount_value, r.amount_text, r.unit, r.normalized_fraction]), [
+      [80, '80 wt%', 'wt%', 0.8],
+      [20, '20 wt%', 'wt%', 0.2],
+    ]);
+    assert.ok(detailRows.every((r) => r.normalization_status === 'complete' && r.normalization_type === 'wt_percent_share' && r.normalization_group === 'F001:G1' && !('role' in r)));
 
     // samples.csv components_json includes the derived fields, with raw fields intact.
     const samplesPath = path.join(batchDir, BATCH_FILES.samples);
@@ -331,14 +339,17 @@ test('export: a legacy batch without stored normalization is derived into CSV, E
 
     // Re-exported result.json / Excel / report carry the derived fields and explanation.
     const saved = JSON.parse(fs.readFileSync(legacyFile, 'utf8'));
-    assert.deepEqual(saved.components.map((c) => c.normalized_fraction), [0.8, 0.2]);
+    assert.equal(saved.components.length, 1);
+    assert.equal(saved.components[0].sample_id, 'F001');
+    assert.equal(saved.components[0].component_count, 2);
+    assert.deepEqual(JSON.parse(saved.components[0].components_json).map((c) => c.normalized_fraction), [0.8, 0.2]);
     assert.ok(saved.files.includes('components.csv'));
     const xlsx = fs.readFileSync(path.join(batchDir, BATCH_FILES.xlsx(batchId)));
-    for (const token of ['配方组分', 'normalized_fraction', 'normalization_type', 'normalization_status']) {
+    for (const token of ['配方组分', 'ingredient:BA', 'ingredient:AA', 'components_json', 'normalized_fraction', 'normalization_status']) {
       assert.ok(xlsx.includes(Buffer.from(token, 'utf8')), `xlsx missing ${token}`);
     }
     const report = fs.readFileSync(path.join(batchDir, BATCH_FILES.report), 'utf8');
-    assert.ok(report.includes('已归一化组分记录'));
+    assert.ok(report.includes('已归一化组分条目'));
     assert.ok(report.includes('normalized_fraction'));
 
     // SQLite has the derived columns and stores raw values unchanged.
@@ -347,12 +358,16 @@ test('export: a legacy batch without stored normalization is derived into CSV, E
     const db = new DatabaseSync(sqliteFile, { readOnly: true });
     try {
       const cols = db.prepare('PRAGMA table_info(components)').all().map((r) => r.name);
-      for (const col of COMPONENT_NORMALIZATION_COLUMNS) assert.ok(cols.includes(col), `sqlite missing ${col}`);
-      const rows = db.prepare('SELECT name, amount_value, amount_text, unit, normalized_fraction, normalization_type, normalization_group, normalization_status FROM components ORDER BY component_index').all();
-      assert.deepEqual(rows.map((r) => [r.name, r.amount_value, r.amount_text, r.unit]), [['BA', 80, '80 wt%', 'wt%'], ['AA', 20, '20 wt%', 'wt%']]);
-      near(rows[0].normalized_fraction, 0.8);
-      near(rows[1].normalized_fraction, 0.2);
-      assert.ok(rows.every((r) => r.normalization_status === 'complete' && r.normalization_type === 'wt_percent_share' && r.normalization_group === 'F001:G1'));
+      assert.deepEqual(cols, ['batch_id', 'sample_id', 'sample_label', 'component_count', 'ingredient:BA', 'ingredient:AA', 'components_json']);
+      const rows = db.prepare('SELECT sample_id, component_count, "ingredient:BA" AS ba, "ingredient:AA" AS aa, components_json FROM components').all();
+      assert.equal(rows.length, 1);
+      assert.equal(rows[0].component_count, 2);
+      assert.equal(rows[0].ba, '80 wt% [total monomers]');
+      const details = JSON.parse(rows[0].components_json);
+      assert.deepEqual(details.map((r) => [r.name, r.amount_value, r.amount_text, r.unit]), [['BA', 80, '80 wt%', 'wt%'], ['AA', 20, '20 wt%', 'wt%']]);
+      near(details[0].normalized_fraction, 0.8);
+      near(details[1].normalized_fraction, 0.2);
+      assert.ok(details.every((r) => r.normalization_status === 'complete' && r.normalization_type === 'wt_percent_share' && r.normalization_group === 'F001:G1' && !('role' in r)));
     } finally { db.close(); }
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
@@ -385,8 +400,8 @@ function writeLegacyDatasetBatch(root, batchId, finishedAt, pluginVersion, compo
 
 test('dataset schema 1.2: legacy batches gain normalization in memory without changing UIDs or splits, and raw files stay untouched', () => {
   assert.equal(DATASET_SCHEMA_VERSION, '1.2');
-  assert.equal(PLUGIN_VERSION, '0.11.1');
-  assert.equal(BUILD_MARK, 'timestamped-extraction-folders-v1');
+  assert.equal(PLUGIN_VERSION, '0.13.0');
+  assert.equal(BUILD_MARK, 'evidence-review-v1');
   const rootOld = fs.mkdtempSync(path.join(os.tmpdir(), 'psa-norm-ds-old-'));
   const rootNew = fs.mkdtempSync(path.join(os.tmpdir(), 'psa-norm-ds-new-'));
   try {

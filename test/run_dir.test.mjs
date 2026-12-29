@@ -51,7 +51,7 @@ function writeResult(dir, result) {
 }
 
 test('v0.11.1: extraction folders use local start time and never collide', () => {
-  assert.equal(BUILD_MARK, 'timestamped-extraction-folders-v1');
+  assert.equal(BUILD_MARK, 'evidence-review-v1');
   const root = makeTemp('psa-rundir-');
   try {
     const when = new Date(2026, 0, 2, 3, 4, 5);

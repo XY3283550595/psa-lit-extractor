@@ -104,6 +104,10 @@ window.__ModuleLoader__.load({
         var aspectsBase = aspectsBaseState[0], setAspectsBase = aspectsBaseState[1];
         var aspectsDraftState = useState([]);
         var aspectsDraft = aspectsDraftState[0], setAspectsDraft = aspectsDraftState[1];
+        var reviewBaseState = useState(true);
+        var reviewBase = reviewBaseState[0], setReviewBase = reviewBaseState[1];
+        var reviewDraftState = useState(true);
+        var reviewDraft = reviewDraftState[0], setReviewDraft = reviewDraftState[1];
 
         useEffect(function () {
           var alive = true;
@@ -124,6 +128,9 @@ window.__ModuleLoader__.load({
               setAspectsPayload(fa);
               setAspectsBase(fa.enabled.slice());
               setAspectsDraft(fa.enabled.slice());
+              var reviewOn = !body.review || body.review.enabled !== false;
+              setReviewBase(reviewOn);
+              setReviewDraft(reviewOn);
               setLoading(false);
               if (onSummary) onSummary(body);
             })
@@ -140,7 +147,9 @@ window.__ModuleLoader__.load({
         var aspectsCatalog = aspectsPayload && Array.isArray(aspectsPayload.catalog) ? aspectsPayload.catalog : [];
         var allAspectNames = aspectsPayload && Array.isArray(aspectsPayload.all) ? aspectsPayload.all : [];
         var version = payload && payload.pluginVersion ? payload.pluginVersion : '';
-        var dirty = !!payload && !!aspectsPayload && (!sameSet(base, draft) || !sameSet(aspectsBase, aspectsDraft));
+        var reviewLabel = payload && payload.review && payload.review.label ? payload.review.label : '抽取后自动复核';
+        var reviewDescription = payload && payload.review && payload.review.description ? payload.review.description : '开启后每次新抽取完成会自动写入本地证据库并复核原文锚点；关闭只跳过自动复核，不改变抽取内容或导出，仍可手动使用 psa_evidence。';
+        var dirty = !!payload && !!aspectsPayload && (!sameSet(base, draft) || !sameSet(aspectsBase, aspectsDraft) || reviewDraft !== reviewBase);
         var canSave = dirty && draft.length > 0 && !saving;
         var onSummary = props && typeof props.onSummary === 'function' ? props.onSummary : null;
 
@@ -207,30 +216,40 @@ window.__ModuleLoader__.load({
           setAspectsDraft(on ? allAspectNames.slice() : []);
         }
 
+        function toggleReview() {
+          if (saving) return;
+          clearNote();
+          setReviewDraft(function (prev) { return !prev; });
+        }
+
         function restoreSaved() {
           if (saving) return;
           clearNote();
           setDraft(base.slice());
           setAspectsDraft(aspectsBase.slice());
+          setReviewDraft(reviewBase);
         }
 
         function save() {
           if (!canSave) return;
           var sent = draft.slice();
           var sentAspects = aspectsDraft.slice();
+          var sentReview = reviewDraft;
           setSaving(true);
           clearNote();
           fetch(ROUTE, {
             method: 'POST',
             headers: { 'content-type': 'application/json', accept: 'application/json' },
             credentials: 'same-origin',
-            body: JSON.stringify({ enabledMetrics: sent, enabledFormulationAspects: sentAspects }),
+            body: JSON.stringify({ enabledMetrics: sent, enabledFormulationAspects: sentAspects, reviewEnabled: sentReview }),
           })
             .then(readJsonResponse)
             .then(function (body) {
               var nextAspects = body && body.formulationAspects;
+              var nextReview = body && body.review;
               if (!body || !Array.isArray(body.enabled) || !nextAspects || !Array.isArray(nextAspects.catalog)
-                || !Array.isArray(nextAspects.all) || !Array.isArray(nextAspects.enabled)) {
+                || !Array.isArray(nextAspects.all) || !Array.isArray(nextAspects.enabled)
+                || !nextReview || typeof nextReview.enabled !== 'boolean') {
                 throw new Error('服务返回的数据格式不正确');
               }
               setPayload(function (prev) { return Object.assign({}, prev || {}, body); });
@@ -239,9 +258,11 @@ window.__ModuleLoader__.load({
               setAspectsPayload(nextAspects);
               setAspectsBase(nextAspects.enabled.slice());
               setAspectsDraft(nextAspects.enabled.slice());
+              setReviewBase(nextReview.enabled);
+              setReviewDraft(nextReview.enabled);
               setNote({
                 kind: 'ok',
-                text: '已保存：启用 ' + body.enabled.length + ' 项性能指标、' + nextAspects.enabled.length + ' 项配方条件。下一次抽取立即生效。',
+                text: '已保存：启用 ' + body.enabled.length + ' 项性能指标、' + nextAspects.enabled.length + ' 项配方条件；' + reviewLabel + (nextReview.enabled ? '已开启' : '已关闭') + '。下一次抽取立即生效。',
               });
               setSaving(false);
               if (onSummary) onSummary(body);
@@ -355,6 +376,45 @@ window.__ModuleLoader__.load({
               },
             }, catalog.map(function (group) { return renderGroup(group, draft, toggle, toggleGroup); })
               .concat(aspectsCatalog.map(function (group) { return renderGroup(group, aspectsDraft, toggleAspect, toggleAspectGroup); }))),
+            h('div', {
+              role: 'group',
+              'aria-label': '复核设置',
+              'data-psa-review-setting': 'true',
+              style: {
+                border: '1px solid ' + (reviewDraft ? 'rgba(15,118,110,0.35)' : C.border),
+                borderRadius: 12, padding: compact ? '10px 12px' : '12px 14px',
+                background: reviewDraft ? 'rgba(15,118,110,0.06)' : C.layer3,
+                display: 'flex', alignItems: 'flex-start', justifyContent: 'space-between', gap: 12,
+              },
+            },
+              h('label', {
+                style: { display: 'flex', alignItems: 'flex-start', gap: 10, minWidth: 0, flex: 1, cursor: saving ? 'not-allowed' : 'pointer' },
+              },
+                h('input', {
+                  type: 'checkbox',
+                  role: 'switch',
+                  'aria-checked': reviewDraft ? 'true' : 'false',
+                  'data-psa-review-toggle': 'true',
+                  checked: reviewDraft,
+                  disabled: saving,
+                  onChange: toggleReview,
+                  style: { accentColor: '#0f766e', width: 16, height: 16, margin: '2px 0 0', flexShrink: 0, cursor: saving ? 'not-allowed' : 'pointer' },
+                }),
+                h('span', { style: { display: 'flex', flexDirection: 'column', gap: 3, minWidth: 0 } },
+                  h('span', { style: { fontSize: 13, fontWeight: 650, color: C.primary } }, reviewLabel),
+                  h('span', { style: { fontSize: 11.5, lineHeight: 1.6, color: C.secondary } }, reviewDescription),
+                ),
+              ),
+              h('span', {
+                'data-psa-review-state': reviewDraft ? 'on' : 'off',
+                style: {
+                  fontSize: 11.5, fontWeight: 650, padding: '4px 9px', borderRadius: 999, whiteSpace: 'nowrap',
+                  color: reviewDraft ? C.ok : C.secondary,
+                  background: reviewDraft ? 'rgba(15,118,110,0.10)' : C.layer2,
+                  border: '1px solid ' + (reviewDraft ? 'rgba(15,118,110,0.25)' : C.border),
+                },
+              }, reviewDraft ? '已开启' : '已关闭'),
+            ),
             draft.length === 0 ? h('div', {
               role: 'alert',
               style: {
@@ -456,6 +516,14 @@ window.__ModuleLoader__.load({
               border: '1px solid rgba(180,83,9,0.22)', whiteSpace: 'nowrap',
             },
           }, '配方 ' + aspectsDraft.length + ' / ' + allAspectNames.length + ' 已启用'),
+          h('span', {
+            'data-psa-review-badge': reviewDraft ? 'on' : 'off',
+            style: {
+              fontSize: 12.5, fontWeight: 600, padding: '5px 11px', borderRadius: 999,
+              color: reviewDraft ? C.ok : C.secondary, background: reviewDraft ? 'rgba(15,118,110,0.10)' : C.layer3,
+              border: '1px solid ' + (reviewDraft ? 'rgba(15,118,110,0.24)' : C.border), whiteSpace: 'nowrap',
+            },
+          }, '复核 ' + (reviewDraft ? '开' : '关')),
         ) : null;
         var rootStyle = compact ? {
           color: C.primary, display: 'flex', flexDirection: 'column', gap: 14,
@@ -503,7 +571,8 @@ window.__ModuleLoader__.load({
           if (body && Array.isArray(body.enabled) && Array.isArray(body.all)) {
             var fa = body.formulationAspects;
             setSummary(body.enabled.length + '/' + body.all.length
-              + (fa && Array.isArray(fa.enabled) && Array.isArray(fa.all) ? ' · ' + fa.enabled.length + '/' + fa.all.length : ''));
+              + (fa && Array.isArray(fa.enabled) && Array.isArray(fa.all) ? ' · ' + fa.enabled.length + '/' + fa.all.length : '')
+              + ' · 复核' + (body.review && body.review.enabled === false ? '关' : '开'));
           }
         }
 

@@ -6,6 +6,7 @@
 
 import path from 'node:path';
 import { cleanText, verifyEvidence, fmtDate } from './util.js';
+import { expandFormulationRows } from './formulation.js';
 
 export const AUDIT_SCHEMA_VERSION = '1.0';
 export const AUDIT_REPORT_FILE = 'audit_report.json';
@@ -322,7 +323,9 @@ export function auditBatch(result, opts = {}) {
   const observations = Array.isArray(result.observations) ? result.observations : [];
   const probeRows = Array.isArray(result.probeConditions) ? result.probeConditions : [];
   const testRows = Array.isArray(result.testConditions) ? result.testConditions : [];
-  const compRows = Array.isArray(result.components) ? result.components : [];
+  // components may be the current one-row-per-formulation wide rows or legacy long rows.
+  // Ledger/checks operate on the expanded component entries of every recipe row.
+  const compRows = expandFormulationRows(Array.isArray(result.components) ? result.components : []);
   const stepRows = Array.isArray(result.processSteps) ? result.processSteps : [];
   const contextRows = Array.isArray(result.formulationContext) ? result.formulationContext : [];
 

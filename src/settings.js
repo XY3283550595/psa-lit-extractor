@@ -10,6 +10,26 @@ import { PLUGIN_VERSION } from './util.js';
 
 export const METRICS_ROUTE_PATH = '/psa-lit-extractor/metrics';
 const MAX_BODY_BYTES = 64 * 1024;
+export const REVIEW_DEFAULT = true;
+
+export function normalizeReviewEnabled(value) {
+  // Only an explicit boolean false disables review; omitted settings keep the default-on behavior.
+  return value === false ? false : REVIEW_DEFAULT;
+}
+
+export function validateReviewEnabled(value) {
+  if (value !== true && value !== false) throw new Error('reviewEnabled 必须是布尔值 true 或 false');
+  return value;
+}
+
+export function reviewPayload(value) {
+  return {
+    enabled: normalizeReviewEnabled(value),
+    default: REVIEW_DEFAULT,
+    label: '抽取后自动复核',
+    description: '开启：新抽取完成后自动写入本地证据库，复核原文锚点并显示统计。关闭：只跳过自动复核，不改变抽取内容或导出；仍可手动使用 psa_evidence。仅对下一次新抽取生效。',
+  };
+}
 
 function isLoopbackHost(hostname) {
   const h = String(hostname || '').toLowerCase();
@@ -72,6 +92,7 @@ function settingsPayload(getCfg, pluginVersion = PLUGIN_VERSION) {
   return {
     ...metricsPayload(cfg.enabledMetrics),
     formulationAspects: formulationAspectsPayload(cfg.enabledFormulationAspects),
+    review: reviewPayload(cfg.reviewEnabled),
     pluginVersion,
   };
 }
@@ -112,15 +133,18 @@ export function createMetricsHandler({ ctx, getCfg, pluginVersion = PLUGIN_VERSI
     }
     const hasMetrics = Object.prototype.hasOwnProperty.call(body, 'enabledMetrics');
     const hasAspects = Object.prototype.hasOwnProperty.call(body, 'enabledFormulationAspects');
-    if (!hasMetrics && !hasAspects) {
+    const hasReview = Object.prototype.hasOwnProperty.call(body, 'reviewEnabled');
+    if (!hasMetrics && !hasAspects && !hasReview) {
       sendJson(res, 400, { error: '缺少 enabledMetrics 或 enabledFormulationAspects 字段' });
       return;
     }
     let nextMetrics = null;
     let nextAspects = null;
+    let nextReview = null;
     try {
       if (hasMetrics) nextMetrics = validateEnabledMetrics(body.enabledMetrics);
       if (hasAspects) nextAspects = validateEnabledFormulationAspects(body.enabledFormulationAspects);
+      if (hasReview) nextReview = validateReviewEnabled(body.reviewEnabled);
     } catch (err) {
       sendJson(res, 400, { error: String(err?.message || err) });
       return;
@@ -137,6 +161,7 @@ export function createMetricsHandler({ ctx, getCfg, pluginVersion = PLUGIN_VERSI
         const patch = { ...(current || {}) };
         if (hasMetrics) patch.enabledMetrics = nextMetrics;
         if (hasAspects) patch.enabledFormulationAspects = nextAspects;
+        if (hasReview) patch.reviewEnabled = nextReview;
         return patch;
       });
     } catch (err) {
@@ -145,15 +170,20 @@ export function createMetricsHandler({ ctx, getCfg, pluginVersion = PLUGIN_VERSI
     }
     let effectiveMetrics = hasMetrics ? nextMetrics : null;
     let effectiveAspects = hasAspects ? nextAspects : null;
+    let effectiveReview = hasReview ? nextReview : null;
     try {
-      effectiveMetrics = normalizeEnabledMetrics(getCfg().enabledMetrics);
-      effectiveAspects = normalizeEnabledFormulationAspects(getCfg().enabledFormulationAspects);
+      const current = getCfg();
+      effectiveMetrics = normalizeEnabledMetrics(current.enabledMetrics);
+      effectiveAspects = normalizeEnabledFormulationAspects(current.enabledFormulationAspects);
+      effectiveReview = normalizeReviewEnabled(current.reviewEnabled);
     } catch { /* keep acknowledged values */ }
     if (effectiveMetrics === null) effectiveMetrics = normalizeEnabledMetrics(undefined);
     if (effectiveAspects === null) effectiveAspects = normalizeEnabledFormulationAspects(undefined);
+    if (effectiveReview === null) effectiveReview = hasReview ? nextReview : REVIEW_DEFAULT;
     sendJson(res, 200, {
       ...metricsPayload(effectiveMetrics),
       formulationAspects: formulationAspectsPayload(effectiveAspects),
+      review: reviewPayload(effectiveReview),
       pluginVersion,
     });
   };

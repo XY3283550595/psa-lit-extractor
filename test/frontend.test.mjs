@@ -35,8 +35,8 @@ async function call(handler, { method = 'GET', headers = { host: HOST }, body, r
   return { status: res.status, headers: res.headers, json, text: res.body };
 }
 
-function fixture({ editorError = null, noEditor = false, initial = ALL_METRICS, initialAspects = ALL_FORMULATION_ASPECTS } = {}) {
-  const state = { enabledMetrics: [...initial], enabledFormulationAspects: [...initialAspects] };
+function fixture({ editorError = null, noEditor = false, initial = ALL_METRICS, initialAspects = ALL_FORMULATION_ASPECTS, initialReview = true } = {}) {
+  const state = { enabledMetrics: [...initial], enabledFormulationAspects: [...initialAspects], reviewEnabled: initialReview };
   const entry = { options: { id: 'include:psa-lit-extractor' }, marker: true };
   const edits = [];
   const ctx = {
@@ -48,12 +48,14 @@ function fixture({ editorError = null, noEditor = false, initial = ALL_METRICS, 
           edits.push({ row, before: structuredClone(state.enabledMetrics) });
           if (editorError) throw editorError;
           const next = change({
-            enabledMetrics: state.enabledMetrics.slice(),
-            enabledFormulationAspects: state.enabledFormulationAspects.slice(),
-            apiKey: 'keep-me',
-          });
+              enabledMetrics: state.enabledMetrics.slice(),
+              enabledFormulationAspects: state.enabledFormulationAspects.slice(),
+              reviewEnabled: state.reviewEnabled,
+              apiKey: 'keep-me',
+            });
           state.enabledMetrics = next.enabledMetrics.slice();
           state.enabledFormulationAspects = next.enabledFormulationAspects.slice();
+          state.reviewEnabled = next.reviewEnabled;
           state.lastConfig = next;
         },
       };
@@ -62,6 +64,7 @@ function fixture({ editorError = null, noEditor = false, initial = ALL_METRICS, 
   const getCfg = () => ({
     enabledMetrics: normalizeEnabledMetrics(state.enabledMetrics),
     enabledFormulationAspects: normalizeEnabledFormulationAspects(state.enabledFormulationAspects),
+    reviewEnabled: state.reviewEnabled,
   });
   return { state, entry, edits, getCfg, handler: createMetricsHandler({ ctx, getCfg }) };
 }
@@ -121,6 +124,9 @@ test('settings GET returns catalog and current scope without exposing unrelated 
   assert.deepEqual(r.json.formulationAspects.all, ALL_FORMULATION_ASPECTS);
   assert.equal(r.json.catalog.length, 3);
   assert.equal(r.json.apiKey, undefined);
+  assert.equal(r.json.review.enabled, true);
+  assert.equal(r.json.review.default, true);
+  assert.equal(r.json.review.label, '抽取后自动复核');
 });
 
 test('settings POST validates, canonicalizes, persists through configEditor and preserves other config', async () => {
@@ -197,7 +203,7 @@ test('client bundle registers a React card on plugins.bundle.config for this pac
   assert.ok(pkg.files.includes('client.js'));
   assert.deepEqual(pkg.dsh.client, { inject: [], platform: 'web', immediately: true });
   assert.equal(PLUGIN_VERSION, pkg.version);
-  assert.equal(BUILD_MARK, 'timestamped-extraction-folders-v1');
+  assert.equal(BUILD_MARK, 'evidence-review-v1');
   let captured = null;
   const window = { __ModuleLoader__: { load(def) { captured = def; } } };
   vm.runInNewContext(fs.readFileSync(path.join(pluginRoot, 'client.js'), 'utf8'), { window, console });
@@ -255,6 +261,50 @@ test('client bundle registers a React card on plugins.bundle.config for this pac
   assert.match(source, /function renderGroup\(group, selected, onToggle, onToggleGroup\)/);
   assert.match(source, /enabledFormulationAspects: sentAspects/);
   assert.match(source, /'配方 ' \+ aspectsDraft\.length/, 'quick entry and panel show the formulation aspect count alongside the metric count');
+  assert.match(source, /body\.review\.enabled !== false/, 'the switch defaults to on for hosts that do not yet send a review field');
+  assert.match(source, /reviewDraft !== reviewBase/, 'the review switch contributes to the unsaved indicator');
+  assert.match(source, /reviewEnabled: sentReview/, 'saving the card persists the review switch together with extraction scope');
+  assert.match(source, /'data-psa-review-toggle': 'true'/, 'card renders a dedicated review switch');
+  assert.match(source, /'data-psa-review-state': reviewDraft \? 'on' : 'off'/, 'switch exposes its saved/draft on-off state');
+  assert.match(source, /setReviewBase\(nextReview\.enabled\);/, 'a successful save resets the saved review baseline');
+  assert.match(source, /setReviewDraft\(reviewBase\)/, 'restoring saved settings also restores the review switch');
+});
+
+test('review switch is exposed by GET, validated strictly, and saved independently or together with extraction scope', async () => {
+  const f = fixture();
+  let r = await call(f.handler, { method: 'POST', body: { reviewEnabled: false } });
+  assert.equal(r.status, 200);
+  assert.equal(r.json.review.enabled, false);
+  assert.deepEqual(f.state.enabledMetrics, ALL_METRICS);
+  assert.deepEqual(f.state.enabledFormulationAspects, ALL_FORMULATION_ASPECTS);
+  assert.equal(f.edits.length, 1);
+  assert.equal(f.state.reviewEnabled, false);
+  assert.equal(f.state.lastConfig.enabledMetrics.length, ALL_METRICS.length);
+  assert.equal(f.state.lastConfig.enabledFormulationAspects.length, ALL_FORMULATION_ASPECTS.length);
+  // The next extraction reads the persisted value through getCfg.
+  r = await call(f.handler);
+  assert.equal(r.json.review.enabled, false);
+  assert.equal(r.json.all.length, 9);
+  assert.equal(r.json.formulationAspects.all.length, 3);
+  // Turning it back on must not reset enabled metrics or formulation aspects.
+  r = await call(f.handler, { method: 'POST', body: { enabledMetrics: ['peel_180'], reviewEnabled: true } });
+  assert.equal(r.status, 200);
+  assert.equal(r.json.review.enabled, true);
+  assert.deepEqual(r.json.enabled, ['peel_180']);
+  assert.deepEqual(f.state.enabledFormulationAspects, ALL_FORMULATION_ASPECTS);
+  assert.equal(f.state.lastConfig.apiKey, 'keep-me');
+
+  // All invalid shapes/types are rejected before configEditor is touched.
+  const g = fixture({ initialReview: false });
+  for (const body of [{ reviewEnabled: 'false' }, { reviewEnabled: 0 }, { reviewEnabled: null }, { reviewEnabled: [] }, { reviewEnabled: 'true' }, { reviewEnabled: 'on' }]) {
+    const bad = await call(g.handler, { method: 'POST', body });
+    assert.equal(bad.status, 400);
+    assert.match(bad.json.error, /reviewEnabled.*布尔值/);
+  }
+  assert.equal(g.edits.length, 0);
+  assert.equal(g.state.reviewEnabled, false, 'invalid saves must not look applied');
+  const noFields = await call(g.handler, { method: 'POST', body: { unrelated: true } });
+  assert.equal(noFields.status, 400);
 });
 
 test('web host registers the exact metrics route and cleans it up with the plugin scope', async () => {

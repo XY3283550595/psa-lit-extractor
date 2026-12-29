@@ -24,7 +24,8 @@ import {
 import {
   normalizeTestCondition, verifyTestConditionEvidence, testConditionKey, testConditionRow,
 } from './conditions.js';
-import { normalizeComponents, mergeComponents, resolveSampleLabel, applyFormulationNormalization } from './formulation.js';
+import { normalizeComponents, mergeComponents, resolveSampleLabel, applyFormulationNormalization, buildFormulationRow } from './formulation.js';
+import { autoReviewBatch } from './evidence_review.js';
 import {
   normalizeProcessSteps, normalizeFormulationContext, mergeProcessSteps, mergeFormulationContext,
   verifyContextEvidence, PROCESS_NUMERIC_FIELDS,
@@ -1137,25 +1138,12 @@ export function assignIds(result) {
         extracted_at: date,
         evidence_verified: s._verify === false ? false : (s._verify === true ? true : ''),
       });
-      comps.forEach((c, ci) => {
-        components.push({
-          batch_id: result.batchId,
-          sample_id: sid,
-          component_index: ci + 1,
-          name: c.name || '',
-          role: c.role || 'unknown',
-          amount_value: c.amount_value ?? '',
-          amount_text: c.amount_text ?? '',
-          unit: c.unit || '',
-          basis: c.basis || '',
-          note: c.note || '',
-          normalized_fraction: c.normalized_fraction ?? '',
-          normalization_type: c.normalization_type || '',
-          normalization_group: c.normalization_group || '',
-          normalization_status: c.normalization_status || 'not_normalizable',
-          normalization_note: c.normalization_note || '',
-        });
-      });
+      // One row per formulation: all components of this sample stay in this row.
+      if (comps.length) {
+        components.push(buildFormulationRow({
+          batch_id: result.batchId, sample_id: sid, sample_label: s.sample_label || '',
+        }, comps));
+      }
       steps.forEach((st, si) => {
         const row = {
           batch_id: result.batchId,
@@ -1334,7 +1322,10 @@ export async function runExtraction({ cfg, args = {}, log = makeLogger(), batchO
   // Normalize once so the cache key, prompts, and output config all describe the same scope.
   const enabledMetrics = normalizeEnabledMetrics(cfg.enabledMetrics);
   const enabledFormulationAspects = normalizeEnabledFormulationAspects(cfg.enabledFormulationAspects);
-  cfg = { ...cfg, enabledMetrics, enabledFormulationAspects };
+  // Strict boolean: a string such as "false" must never be mistaken for an enabled switch.
+  // undefined keeps the documented default (on) for direct/programmatic callers.
+  const reviewEnabled = cfg.reviewEnabled === undefined ? true : cfg.reviewEnabled === true;
+  cfg = { ...cfg, enabledMetrics, enabledFormulationAspects, reviewEnabled };
   const enabledSet = new Set(enabledMetrics);
   const bid = batchOverride || batchId(startedDate);
   const baseDir = args.outputDir ? path.resolve(args.outputDir) : path.resolve(cfg.outputDir);
@@ -1371,6 +1362,7 @@ export async function runExtraction({ cfg, args = {}, log = makeLogger(), batchO
       maxOutputTokens: cfg.maxOutputTokens,
       enabledMetrics,
       enabledFormulationAspects,
+      reviewEnabled,
     },
     docs: [],
     samples: [],
@@ -1474,14 +1466,32 @@ export async function runExtraction({ cfg, args = {}, log = makeLogger(), batchO
   finalResult.finishedAt = fmtDate();
   finalResult.durationMs = Date.now() - started;
   writeJsonAtomic(path.join(batchDir, BATCH_FILES.json), finalResult);
+  let review = { enabled: reviewEnabled, status: 'disabled', note: '自动复核已关闭；抽取结果已正常保存，可手动调用 psa_evidence。' };
+  if (reviewEnabled) {
+    progress.update({ stage: 'review', message: '抽取完成，正在写入本地证据库并复核原文锚点…' });
+    try {
+      review = await autoReviewBatch({ batchDir, outputDir: baseDir, result, finalResult, log });
+    } catch (err) {
+      review = { enabled: true, status: 'error', error: String(err?.message || err), note: '自动复核失败不影响已保存的抽取结果。' };
+    }
+    if (review.status === 'error') { try { log(`自动复核失败（不影响抽取结果）: ${review.error}`); } catch { /* ignore */ } }
+    else { try { log(`自动复核完成: ${review.verify?.exact || 0}/${review.verify?.observations || 0} 精确锚点，建议复核 ${review.verify?.review_items || 0} 条；证据库 ${review.dbPath}`); } catch { /* ignore */ } }
+  } else {
+    try { log('自动复核已关闭（reviewEnabled=false），跳过证据库写入；仍可手动调用 psa_evidence。'); } catch { /* ignore */ }
+    // Persist the disabled state with the batch so psa_status can still report that
+    // review was intentionally skipped for this extraction (not failed).
+    finalResult.review = review;
+    writeJsonAtomic(path.join(batchDir, BATCH_FILES.json), finalResult);
+  }
   progress.update({
     status: 'done',
     stage: 'finished',
     done: docsFound.length,
     total: docsFound.length,
-    message: `完成：${counts.samples} 样品 / ${counts.observations} 观测 / ${counts.probeConditions} 条探针条件；输出 ${batchDir}${cacheHits ? `（缓存命中 ${cacheHits}/${docsFound.length} 篇）` : ''}`,
+    message: `完成：${counts.samples} 样品 / ${counts.observations} 观测 / ${counts.probeConditions} 条探针条件；输出 ${batchDir}${cacheHits ? `（缓存命中 ${cacheHits}/${docsFound.length} 篇）` : ''}${reviewEnabled ? `；自动复核 ${review.status}` : '；自动复核已关闭'}`,
     resultFile: path.join(batchDir, BATCH_FILES.json),
+    result: { batchId: bid, batchDir, review },
   });
   progress.log(`批次 ${bid} 完成：${counts.samples} 样品 / ${counts.observations} 观测 / ${counts.probeConditions} 条探针条件，输出目录 ${batchDir}`);
-  return { ...finalResult, summary: { batchId: bid, batchDir, files, counts } };
+  return { ...finalResult, review, summary: { batchId: bid, batchDir, files, counts, review } };
 }
